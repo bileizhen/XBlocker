@@ -27,6 +27,8 @@ internal fun LazyListScope.settingsItems(
     state: UiState,
     vm: MainViewModel,
     onOpenTheme: () -> Unit,
+    onOpenNameFilter: () -> Unit,
+    onOpenLanguageFilter: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenAbout: () -> Unit,
     onSendLog: () -> Unit,
@@ -135,6 +137,55 @@ internal fun LazyListScope.settingsItems(
                 startAction = { SettingsIcon(Icons.Rounded.ContactPage) },
                 checked = state.settings.preserveProfileReposts,
                 onCheckedChange = { value -> vm.update { it.copy(preserveProfileReposts = value) } },
+            )
+            SwitchPreference(
+                title = resources.getString(R.string.block_non_followed_blue),
+                summary = resources.getString(R.string.block_non_followed_blue_summary),
+                startAction = { SettingsIcon(Icons.Rounded.CheckCircleOutline) },
+                checked = state.settings.blockNonFollowedBlue,
+                onCheckedChange = { value -> vm.update { it.copy(blockNonFollowedBlue = value) } },
+            )
+            SwitchPreference(
+                title = resources.getString(R.string.block_non_followed_blue_replies),
+                summary = resources.getString(R.string.block_non_followed_blue_replies_summary),
+                startAction = { SettingsIcon(Icons.Rounded.ChatBubble) },
+                checked = state.settings.blockNonFollowedBlueReplies,
+                enabled = state.settings.blockNonFollowedBlue,
+                onCheckedChange = { value -> vm.update { it.copy(blockNonFollowedBlueReplies = value) } },
+            )
+            SwitchPreference(
+                title = resources.getString(R.string.preserve_followed_blue_replies),
+                summary = resources.getString(R.string.preserve_followed_blue_replies_summary),
+                startAction = { SettingsIcon(Icons.Rounded.ContactPage) },
+                checked = state.settings.preserveFollowedBlueReplies,
+                enabled = state.settings.blockNonFollowedBlue,
+                onCheckedChange = { value -> vm.update { it.copy(preserveFollowedBlueReplies = value) } },
+            )
+            val nameSelectedCount = state.settings.nameCharPresets.size + state.settings.nameCharSymbols.size
+            ArrowPreference(
+                title = resources.getString(R.string.name_char_filter),
+                summary = if (state.settings.blockNameChars) {
+                    resources.getString(R.string.name_char_filter_entry_summary, state.settings.nameCharPresets.size, state.settings.nameCharSymbols.size)
+                } else {
+                    resources.getString(R.string.name_char_filter_entry_disabled, nameSelectedCount)
+                },
+                startAction = { SettingsIcon(Icons.Rounded.Badge) },
+                onClick = onOpenNameFilter,
+            )
+            val langCount = if (state.settings.languageFilterAllowlist) {
+                state.settings.allowedLanguages.size
+            } else {
+                state.settings.blockedLanguages.size
+            }
+            ArrowPreference(
+                title = resources.getString(R.string.language_filter),
+                summary = when {
+                    !state.settings.blockLanguages -> resources.getString(R.string.language_filter_entry_disabled, langCount)
+                    state.settings.languageFilterAllowlist -> resources.getString(R.string.language_filter_entry_allowlist, langCount)
+                    else -> resources.getString(R.string.language_filter_entry_blocklist, langCount)
+                },
+                startAction = { SettingsIcon(Icons.Rounded.Language) },
+                onClick = onOpenLanguageFilter,
             )
         }
     }

@@ -14,10 +14,16 @@ class HistoryPresentationTest {
 
     @Test fun rulesOnlyOfferAllowlistingForActualAccounts() {
         val records = historyRecords(listOf(event(), event("2", category = "推广", reason = "推广广告"),
-            event("3", category = "转帖", reason = "时间线转帖"), event("4", handle = "")))
-        assertEquals(listOf(HistoryFilter.Rules, HistoryFilter.Promoted, HistoryFilter.Reposts, HistoryFilter.Rules), records.map { it.kind })
-        assertEquals(listOf(true, false, false, false), records.map { it.canAllowlist })
+            event("3", category = "转帖", reason = "时间线转帖"), event("4", handle = ""),
+            event("5", handle = "BlueSpammer", category = "蓝色认证", reason = "未关注蓝色认证", rule = "is_blue_verified"),
+            event("6", handle = "FlagUser", category = "名称字符", reason = "昵称", rule = "preset:any_flag"),
+            event("7", handle = "LangUser", category = "语言过滤", reason = "语言", rule = "lang:ar")))
+        assertEquals(listOf(HistoryFilter.Rules, HistoryFilter.Promoted, HistoryFilter.Reposts, HistoryFilter.Rules, HistoryFilter.BlueVerified, HistoryFilter.Rules, HistoryFilter.Rules), records.map { it.kind })
+        assertEquals(listOf(true, false, false, false, true, true, true), records.map { it.canAllowlist })
         assertEquals("alice", records.first().normalizedHandle)
+        assertEquals("bluespammer", records[4].normalizedHandle)
+        assertEquals("5", records.single { it.matches("bluespammer") }.id)
+        assertEquals("7", records.single { it.matches("lang:ar") }.id)
     }
 
     @Test fun searchesAccountsAndRulesAsLiteralCaseInsensitiveText() {

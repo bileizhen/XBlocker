@@ -20,6 +20,7 @@ class FilterStats {
     val replies = java.util.concurrent.atomic.AtomicLong()
     val promoted = java.util.concurrent.atomic.AtomicLong()
     val reposts = java.util.concurrent.atomic.AtomicLong()
+    val blueVerified = java.util.concurrent.atomic.AtomicLong()
     val blocked = java.util.concurrent.atomic.AtomicLong()
     /** Field-name paths of the first recognized payloads; schema only, never values. */
     val fingerprint: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -43,9 +44,9 @@ class FilterStats {
         "responses" to responses.get(), "envelopes" to envelopes.get(), "jsonParsed" to jsonParsed.get(),
         "entriesArrays" to entriesArrays.get(), "entriesInspected" to entriesInspected.get(), "tweets" to tweets.get(),
         "texts" to texts.get(), "replies" to replies.get(), "promoted" to promoted.get(),
-        "reposts" to reposts.get(), "blocked" to blocked.get())
+        "reposts" to reposts.get(), "blueVerified" to blueVerified.get(), "blocked" to blocked.get())
     companion object {
-        private val INTERESTING = Regex("(?i)(tweet|entries|entry|content|item|module|result|legacy|full_text|user|core|promoted|typename|cursor|reply_to|conversation|rest_id|social|context)")
+        private val INTERESTING = Regex("(?i)(tweet|entries|entry|content|item|module|result|legacy|full_text|user|core|promoted|typename|cursor|reply_to|conversation|rest_id|social|context|blue_verified|verification|relationship|following|reposted|lang)")
     }
 }
 
@@ -63,6 +64,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             stats.jsonParsed.incrementAndGet()
             val events = mutableListOf<BlockEvent>()
             var recognized = false
+            val repliedByFollowedIds = if (engine.settings.blockNonFollowedBlue && engine.settings.preserveFollowedBlueReplies) {
+                collectRepliedByFollowedIds(root)
+            } else emptySet()
             fun visit(node: Any?, depth: Int, inProfile: Boolean) {
                 if (depth > 40) return
                 when (node) {
@@ -78,7 +82,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                                 if ((0 until value.length()).any { i -> value.optJSONObject(i)?.let { it.has("entryId") || it.has("entry_id") } == true }) {
                                     recognized = true
                                 }
-                                filterEntries(value, events, !profile || !engine.settings.preserveProfileReposts)
+                                filterEntries(value, events, !profile || !engine.settings.preserveProfileReposts, !profile, repliedByFollowedIds)
                             } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
                                 visit(value, depth + 1, profile)
                             }
@@ -93,7 +97,96 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         } catch (_: Exception) { FilterResult(input, emptyList(), false) }
     }
 
-    private fun filterEntries(entries: JSONArray, events: MutableList<BlockEvent>, allowReposts: Boolean) {
+    private fun collectRepliedByFollowedIds(root: JSONObject): Set<String> {
+        val tweetsById = HashMap<String, Tweet>()
+        val allTweets = ArrayList<Tweet>()
+        val conversationModules = ArrayList<List<Tweet>>()
+
+        fun scanEntries(entries: JSONArray, insideConversation: Boolean): List<Tweet> {
+            val collected = ArrayList<Tweet>()
+            for (i in 0 until entries.length()) {
+                val entry = entries.optJSONObject(i) ?: continue
+                val entryId = entry.optString("entryId").ifBlank { entry.optString("entry_id") }
+                val content = entry.optJSONObject("content") ?: entry.optJSONObject("item") ?: entry
+                val items = content.optJSONArray("items")
+                if (items != null) {
+                    val moduleTweets = scanEntries(items, insideConversation || entryId.contains("conversation", ignoreCase = true))
+                    if (moduleTweets.isNotEmpty() &&
+                        (entryId.contains("conversation", ignoreCase = true) || moduleTweets.any { it.isReply })) {
+                        conversationModules.add(moduleTweets)
+                    }
+                    continue
+                }
+                val item = content.optJSONObject("itemContent") ?: content
+                if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
+                val container = findTweetContainer(item, 0)
+                val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
+                val tweet = result?.let(::readTweet) ?: continue
+                allTweets.add(tweet)
+                collected.add(tweet)
+                if (tweet.id.isNotBlank()) tweetsById[tweet.id] = tweet
+            }
+            return collected
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (depth > 40) return
+            when (node) {
+                is JSONObject -> {
+                    for (key in node.keys().asSequence().toList()) {
+                        val value = node.opt(key)
+                        if (value is JSONArray && key in setOf("entries", "moduleItems")) {
+                            scanEntries(value, false)
+                        } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
+                            walk(value, depth + 1)
+                        }
+                    }
+                }
+                is JSONArray -> for (i in 0 until node.length()) walk(node.opt(i), depth + 1)
+            }
+        }
+
+        walk(root, 0)
+        val exempted = HashSet<String>()
+        val queue = ArrayDeque<Tweet>()
+        val visited = HashSet<String>()
+        for (tweet in allTweets) {
+            if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
+                queue.addLast(tweet)
+                if (tweet.id.isNotBlank()) visited.add(tweet.id)
+            }
+        }
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            val parentId = current.inReplyToStatusId
+            if (parentId.isNotBlank() && exempted.add(parentId)) {
+                tweetsById[parentId]?.let { parent ->
+                    if (parent.id.isBlank() || visited.add(parent.id)) queue.addLast(parent)
+                }
+            }
+        }
+        for (module in conversationModules) {
+            for (idx in 1 until module.size) {
+                val tweet = module[idx]
+                if ((tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) &&
+                    tweet.inReplyToStatusId.isBlank()) {
+                    for (prev in 0 until idx) {
+                        val prevId = module[prev].id
+                        if (prevId.isNotBlank()) exempted.add(prevId)
+                    }
+                }
+            }
+        }
+        return exempted
+    }
+
+    private fun filterEntries(
+        entries: JSONArray,
+        events: MutableList<BlockEvent>,
+        allowReposts: Boolean,
+        allowBlueFilter: Boolean,
+        repliedByFollowedIds: Set<String>,
+    ) {
         for (i in entries.length() - 1 downTo 0) {
             val entry = entries.optJSONObject(i) ?: continue
             stats.entriesInspected.incrementAndGet()
@@ -101,7 +194,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             val items = content.optJSONArray("items")
             if (items != null) {
                 val originalCount = items.length()
-                filterEntries(items, events, allowReposts)
+                filterEntries(items, events, allowReposts, allowBlueFilter, repliedByFollowedIds)
                 if (originalCount > 0 && items.length() == 0) entries.remove(i)
                 continue
             }
@@ -126,16 +219,33 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             if (promoted) stats.promoted.incrementAndGet()
             val repostSignal = if (container != null && tweet != null) repostSignal(result, container, item, content) else null
             if (repostSignal != null) stats.reposts.incrementAndGet()
+            val hasSocialRetweet = if (container != null) hasSocialContextRetweet(container, item, content) else hasSocialContextRetweet(item, content)
+            val repostedByFollowed = if (tweet != null) {
+                (tweet.hasRepostedTweet && (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle))) ||
+                    (!tweet.hasRepostedTweet && hasSocialRetweet)
+            } else false
+            val repliedByFollowed = tweet != null && tweet.id.isNotBlank() && tweet.id in repliedByFollowedIds
+            val focal = if (container != null) isFocalTweet(item, content, container) else isFocalTweet(item, content)
             val hit = when {
                 engine.settings.blockPromoted && sspSlot -> Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
                 engine.settings.blockPromoted && promoted -> Match("推广广告", "promotedMetadata", "推广")
                 engine.settings.blockReposts && allowReposts && repostSignal != null -> Match("时间线转帖", repostSignal, "转帖")
                 else -> tweet?.let(engine::match)
+                    ?: if (allowBlueFilter && !focal && tweet != null) {
+                        engine.matchNonFollowedBlue(tweet, repostedByFollowed, repliedByFollowed)
+                    } else null
             }
             if (hit != null) {
+                if (hit.category == "蓝色认证") stats.blueVerified.incrementAndGet()
                 stats.blocked.incrementAndGet()
                 entries.remove(i)
-                events += BlockEvent(tweet?.id?.takeIf { it.isNotBlank() } ?: entryId, tweet?.handle.orEmpty(), hit.reason, hit.rule, hit.category)
+                events += BlockEvent(
+                    tweet?.id?.takeIf { it.isNotBlank() } ?: entryId,
+                    hit.targetHandle.ifBlank { tweet?.handle.orEmpty() },
+                    hit.reason,
+                    hit.rule,
+                    hit.category,
+                )
             }
         }
     }
@@ -197,6 +307,79 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         return null
     }
 
+    private fun hasSocialContextRetweet(vararg contexts: JSONObject): Boolean {
+        for (context in contexts) {
+            for (key in listOf("socialContext", "social_context")) {
+                val social = context.optJSONObject(key) ?: continue
+                val general = social.optJSONObject("generalContext") ?: social.optJSONObject("general_context") ?: social
+                if (general.optString("contextType").equals("Retweet", ignoreCase = true) ||
+                    general.optString("context_type").equals("Retweet", ignoreCase = true)) return true
+            }
+        }
+        return false
+    }
+
+    private fun isFocalTweet(vararg contexts: JSONObject): Boolean = contexts.any { context ->
+        listOf("tweetDisplayType", "tweet_display_type", "displayType", "display_type").any { key ->
+            context.optString(key).equals("FocalTweet", ignoreCase = true)
+        }
+    }
+
+    private data class UserInfo(
+        val name: String,
+        val handle: String,
+        val isBlueVerified: Boolean,
+        val isFollowing: Boolean,
+        val isSelf: Boolean,
+    )
+
+    private fun unwrapUser(result: JSONObject?): JSONObject? = when {
+        result == null -> null
+        result.optString("__typename") == "UserWithVisibilityResults" -> result.optJSONObject("user")
+        else -> result
+    }
+
+    private fun readUserInfo(tweet: JSONObject): UserInfo {
+        // The Android payload names the link "user_result", the web payload "user_results".
+        val rawUser = tweet.optJSONObject("core")?.let { it.optJSONObject("user_results") ?: it.optJSONObject("user_result") }?.optJSONObject("result")
+        val user = unwrapUser(rawUser) ?: return UserInfo("", "", false, false, false)
+        val userLegacy = user.optJSONObject("legacy")
+        val userCore = user.optJSONObject("core")
+        val verification = user.optJSONObject("verification")
+        val perspectives = user.optJSONObject("relationship_perspectives") ?: user.optJSONObject("relationshipPerspectives")
+        val verifiedType = verification?.optString("verified_type").orEmpty()
+            .ifBlank { verification?.optString("verifiedType").orEmpty() }
+            .ifBlank { userLegacy?.optString("verified_type").orEmpty() }
+            .ifBlank { user.optString("verified_type") }
+        val rawBlue = user.optBoolean("is_blue_verified") || user.optBoolean("isBlueVerified") ||
+            verification?.optBoolean("is_blue_verified") == true || verification?.optBoolean("isBlueVerified") == true ||
+            userLegacy?.optBoolean("is_blue_verified") == true || userLegacy?.optBoolean("isBlueVerified") == true
+        val isBlueVerified = rawBlue && !verifiedType.equals("Business", ignoreCase = true) &&
+            !verifiedType.equals("Government", ignoreCase = true)
+        val isFollowing = perspectives?.optBoolean("following") == true ||
+            perspectives?.optBoolean("is_following") == true ||
+            userLegacy?.optBoolean("following") == true ||
+            user.optBoolean("following") == true ||
+            user.optBoolean("is_following") == true ||
+            user.optBoolean("isFollowing") == true
+        val isSelf = user.optBoolean("is_self") || user.optBoolean("isSelf")
+        val name = userCore?.optString("name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("name").orEmpty()
+        val handle = userCore?.optString("screen_name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("screen_name").orEmpty()
+        return UserInfo(name, handle, isBlueVerified, isFollowing, isSelf)
+    }
+
+    private fun findRepostedTweet(tweet: JSONObject): JSONObject? {
+        for (body in listOfNotNull(tweet.optJSONObject("legacy"), tweet.optJSONObject("details"), tweet)) {
+            for (key in listOf("retweeted_status_result", "repostedStatusResults")) {
+                val original = body.optJSONObject(key)?.optJSONObject("result")
+                if (original != null && original.length() > 0) return unwrapTweet(original)
+            }
+            val legacyOriginal = body.optJSONObject("retweeted_status")
+            if (legacyOriginal != null && legacyOriginal.length() > 0) return unwrapTweet(legacyOriginal)
+        }
+        return null
+    }
+
     private fun readTweet(result: JSONObject): Tweet? {
         val tweet = unwrapTweet(result) ?: return null
         // 12.16.3's new client moves text/reply metadata to details while retaining legacy.
@@ -226,22 +409,61 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 }
             }
         }.distinct().take(32)
-        // The Android payload names the link "user_result", the web payload "user_results".
-        val user = tweet.optJSONObject("core")?.let { it.optJSONObject("user_results") ?: it.optJSONObject("user_result") }?.optJSONObject("result")
-        val userLegacy = user?.optJSONObject("legacy")
-        val userCore = user?.optJSONObject("core")
-        val replyId = statusField("in_reply_to_status_id_str")
-        val replyReference = tweet.optJSONObject("reply_to_results")?.opt("rest_id")
-            ?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
+        val outerUser = readUserInfo(tweet)
+        val reposted = findRepostedTweet(tweet)
+        val repostedUser = reposted?.let(::readUserInfo)
+        val replyId = statusField("in_reply_to_status_id_str").ifBlank { statusField("in_reply_to_status_id") }
+        val replyReference = tweet.optJSONObject("reply_to_results")?.let { ref ->
+            ref.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() && it != "0" }
+                ?: ref.optJSONObject("result")?.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()
+                    ?.takeIf { it.isNotBlank() && it != "0" }
+        }.orEmpty()
+        val inReplyToStatusId = listOf(replyId, replyReference).firstOrNull { it.isNotBlank() && it != "0" }.orEmpty()
         val id = statusField("rest_id").ifBlank { statusField("id_str").ifBlank { statusField("id") } }
-        val explicitReply = listOf(replyId, replyReference).any { it.isNotBlank() && it != "0" }
+        val explicitReply = inReplyToStatusId.isNotBlank()
         // Thread roots carry conversation_id_str equal to their own id; replies carry the root's.
         val conversationId = statusField("conversation_id_str")
         val threadReply = conversationId.isNotBlank() && id.isNotBlank() && conversationId != id
-        return Tweet(id, text,
-            userCore?.optString("name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("name").orEmpty(),
-            userCore?.optString("screen_name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("screen_name").orEmpty(),
-            explicitReply || threadReply, urls)
+        val outerLang = statusField("lang")
+        val lang = if (LanguageCatalog.normalizeCode(outerLang).isNotEmpty() || reposted == null) {
+            outerLang
+        } else {
+            val repostedBodies = listOfNotNull(reposted.optJSONObject("details"), reposted.optJSONObject("legacy"), reposted)
+            val innerLang = repostedBodies.asSequence()
+                .mapNotNull { it.opt("lang") }
+                .filter { it != JSONObject.NULL }
+                .map { it.toString() }
+                .firstOrNull { LanguageCatalog.normalizeCode(it).isNotEmpty() }
+            if (!innerLang.isNullOrEmpty()) {
+                innerLang
+            } else {
+                val innerNote = reposted.optJSONObject("note_tweet")?.optJSONObject("note_tweet_results")?.optJSONObject("result")
+                val innerText = innerNote?.optString("text")?.takeIf { it.isNotBlank() }
+                    ?: repostedBodies.asSequence().mapNotNull { it.opt("full_text") ?: it.opt("text") }
+                        .filter { it != JSONObject.NULL }.map { it.toString() }.firstOrNull { it.isNotBlank() }.orEmpty()
+                LanguageCatalog.detectScriptLanguage(innerText)
+            }
+        }
+        return Tweet(
+            id = id,
+            text = text,
+            name = outerUser.name,
+            handle = outerUser.handle,
+            isReply = explicitReply || threadReply,
+            urls = urls,
+            isBlueVerified = outerUser.isBlueVerified,
+            isFollowing = outerUser.isFollowing,
+            isSelf = outerUser.isSelf,
+            inReplyToStatusId = inReplyToStatusId,
+            conversationId = conversationId,
+            repostedAuthorName = repostedUser?.name.orEmpty(),
+            repostedAuthorHandle = repostedUser?.handle.orEmpty(),
+            repostedAuthorBlueVerified = repostedUser?.isBlueVerified ?: false,
+            repostedAuthorFollowing = repostedUser?.isFollowing ?: false,
+            repostedAuthorSelf = repostedUser?.isSelf ?: false,
+            hasRepostedTweet = reposted != null,
+            lang = lang,
+        )
     }
     private fun unwrapTweet(result: JSONObject): JSONObject? =
         if (result.optString("__typename") == "TweetWithVisibilityResults") result.optJSONObject("tweet") else result

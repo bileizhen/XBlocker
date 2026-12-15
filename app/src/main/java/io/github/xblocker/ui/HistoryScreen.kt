@@ -192,22 +192,26 @@ private fun HistoryRecordCard(
                 HistoryFilter.Promoted -> resources.getString(R.string.history_promoted_hidden)
                 HistoryFilter.VideoAds -> resources.getString(R.string.history_video_ad_hidden)
                 HistoryFilter.Reposts -> resources.getString(R.string.history_repost_hidden)
+                HistoryFilter.BlueVerified -> resources.getString(R.string.history_blue_verified_hidden)
                 else -> listOf(record.category, record.reason).filter { it.isNotBlank() }
                     .joinToString(" · ") { LocalizedText.resolve(context, it) }
             }, fontSize = 12.sp, color = colors.onSurfaceVariantSummary,
                 modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (record.kind == HistoryFilter.Rules && record.rule.isNotBlank() && !expanded) {
-            Text(record.rule, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2,
+        val displayRule = if (record.kind == HistoryFilter.Rules && record.rule.isNotBlank()) {
+            LocalizedText.resolve(context, record.rule)
+        } else ""
+        if (displayRule.isNotBlank() && !expanded) {
+            Text(displayRule, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2,
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
         }
         AnimatedVisibility(expanded) {
             Column(Modifier.fillMaxWidth().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 HorizontalDivider()
-                if (record.kind == HistoryFilter.Rules && record.rule.isNotBlank()) {
+                if (displayRule.isNotBlank()) {
                     Text(resources.getString(R.string.history_matched_rule), fontSize = 12.sp, color = colors.onSurfaceVariantSummary)
                     SelectionContainer {
-                        Text(record.rule, fontSize = 13.sp, lineHeight = 20.sp,
+                        Text(displayRule, fontSize = 13.sp, lineHeight = 20.sp,
                             fontFamily = if (record.rule.startsWith("/")) FontFamily.Monospace else FontFamily.Default)
                     }
                 }
@@ -224,6 +228,7 @@ private fun HistoryRecordCard(
                     Text(resources.getString(when (record.kind) {
                         HistoryFilter.Promoted -> R.string.history_promoted_policy
                         HistoryFilter.VideoAds -> R.string.history_video_ad_policy
+                        HistoryFilter.BlueVerified -> R.string.history_blue_verified_policy
                         else -> R.string.history_repost_policy
                     }),
                         fontSize = 12.sp, color = colors.onSurfaceVariantSummary)
@@ -254,6 +259,7 @@ private fun HistoryEmpty(resources: Resources, noRecords: Boolean, onReset: () -
 private fun HistoryFilter.titleResource(): Int = when (this) {
     HistoryFilter.All -> R.string.history_filter_all
     HistoryFilter.Rules -> R.string.history_filter_rules
+    HistoryFilter.BlueVerified -> R.string.category_blue_verified
     HistoryFilter.Promoted -> R.string.category_promoted
     HistoryFilter.VideoAds -> R.string.category_video_ads
     HistoryFilter.Reposts -> R.string.category_reposts

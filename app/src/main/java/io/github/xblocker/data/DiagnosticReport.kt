@@ -47,6 +47,16 @@ object DiagnosticReport {
             put("checkNames", state.settings.checkNames)
             put("blockPromoted", state.settings.blockPromoted)
             put("blockReposts", state.settings.blockReposts)
+            put("blockNonFollowedBlue", state.settings.blockNonFollowedBlue)
+            put("blockNonFollowedBlueReplies", state.settings.blockNonFollowedBlueReplies)
+            put("preserveFollowedBlueReplies", state.settings.preserveFollowedBlueReplies)
+            put("blockNameChars", state.settings.blockNameChars)
+            put("nameCharPresetCount", state.settings.nameCharPresets.size)
+            put("nameCharSymbolCount", state.settings.nameCharSymbols.size)
+            put("blockLanguages", state.settings.blockLanguages)
+            put("languageFilterAllowlist", state.settings.languageFilterAllowlist)
+            put("blockedLanguageCount", state.settings.blockedLanguages.size)
+            put("allowedLanguageCount", state.settings.allowedLanguages.size)
             put("cloudEnabled", state.settings.cloudEnabled)
             put("fluidCloud", state.fluidCloud)
             put("autoUpdate", state.autoUpdate)
@@ -59,7 +69,7 @@ object DiagnosticReport {
         }
         // Keep diagnostics explicit: never export stored rules, whitelist or tweet history.
         val diagnostics = JSONObject().apply {
-            for (key in listOf("lastSeen", "pid", "adapter", "responses", "seen", "filtered", "reposts", "error")) {
+            for (key in listOf("lastSeen", "pid", "adapter", "responses", "seen", "filtered", "reposts", "blueVerified", "error")) {
                 if (state.diagnostics.has(key)) put(key, state.diagnostics.get(key))
             }
         }
