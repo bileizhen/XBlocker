@@ -119,12 +119,20 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 }
                 val item = content.optJSONObject("itemContent") ?: content
                 if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
-                val container = findTweetContainer(item, 0)
-                val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
-                val tweet = result?.let(::readTweet) ?: continue
-                allTweets.add(tweet)
-                collected.add(tweet)
-                if (tweet.id.isNotBlank()) tweetsById[tweet.id] = tweet
+                val containers = ArrayList<JSONObject>()
+                collectTweetContainers(item, 0, containers)
+                val itemTweets = ArrayList<Tweet>()
+                for (container in containers) {
+                    val result = (container.optJSONObject("tweetResult") ?: container.optJSONObject("tweet_results"))?.optJSONObject("result")
+                    val tweet = result?.let(::readTweet) ?: continue
+                    allTweets.add(tweet)
+                    collected.add(tweet)
+                    itemTweets.add(tweet)
+                    if (tweet.id.isNotBlank()) tweetsById[tweet.id] = tweet
+                }
+                if (itemTweets.size > 1) {
+                    conversationModules.add(itemTweets)
+                }
             }
             return collected
         }
@@ -162,6 +170,12 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             if (parentId.isNotBlank() && exempted.add(parentId)) {
                 tweetsById[parentId]?.let { parent ->
                     if (parent.id.isBlank() || visited.add(parent.id)) queue.addLast(parent)
+                }
+            }
+            val convId = current.conversationId
+            if (convId.isNotBlank() && convId != current.id && exempted.add(convId)) {
+                tweetsById[convId]?.let { rootTweet ->
+                    if (rootTweet.id.isBlank() || visited.add(rootTweet.id)) queue.addLast(rootTweet)
                 }
             }
         }
@@ -305,6 +319,29 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             is JSONArray -> for (i in 0 until minOf(node.length(), 40)) findTweetContainer(node.opt(i), depth + 1)?.let { return it }
         }
         return null
+    }
+
+    private fun collectTweetContainers(node: Any?, depth: Int, out: MutableList<JSONObject>) {
+        if (depth > 5) return
+        when (node) {
+            is JSONObject -> {
+                if (node.optJSONObject("tweetResult") != null || node.optJSONObject("tweet_results") != null) {
+                    out.add(node)
+                    return
+                }
+                for (key in node.keys().asSequence().toList()) {
+                    if (key in setOf(
+                            "quoted_status_result", "quotedPostResults", "quoted_tweet_results",
+                            "retweeted_status_result", "repostedStatusResults", "user_results", "user_result",
+                        )
+                    ) continue
+                    collectTweetContainers(node.opt(key), depth + 1, out)
+                }
+            }
+            is JSONArray -> for (i in 0 until minOf(node.length(), 40)) {
+                collectTweetContainers(node.opt(i), depth + 1, out)
+            }
+        }
     }
 
     private fun hasSocialContextRetweet(vararg contexts: JSONObject): Boolean {

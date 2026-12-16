@@ -61,21 +61,47 @@ class LanguageFilterTest {
         }
     }
 
-    @Test fun `detects unambiguous non-Latin scripts and fails open on Latin text`() {
+    @Test fun `detects unambiguous non-Latin scripts and fails open on shared scripts or Latin text`() {
         assertEquals("ja", LanguageCatalog.detectScriptLanguage("今日はいい天気ですね"))
         assertEquals("ko", LanguageCatalog.detectScriptLanguage("안녕하세요 오늘도 화이팅"))
         assertEquals("zh", LanguageCatalog.detectScriptLanguage("今天天气真不错"))
-        assertEquals("ar", LanguageCatalog.detectScriptLanguage("مرحبا بكم في هذا الحساب"))
-        assertEquals("fa", LanguageCatalog.detectScriptLanguage("سلام دوستان عزیز، چطورید؟"))
-        assertEquals("ur", LanguageCatalog.detectScriptLanguage("آپ کیسے ہیں؟ اردو ٹویٹ"))
-        assertEquals("hi", LanguageCatalog.detectScriptLanguage("नमस्ते सभी को"))
-        assertEquals("ru", LanguageCatalog.detectScriptLanguage("Привет всем на платформе"))
-        assertEquals("uk", LanguageCatalog.detectScriptLanguage("Привіт усім! Слава Україні"))
         assertEquals("th", LanguageCatalog.detectScriptLanguage("สวัสดีครับทุกคน"))
         assertEquals("he", LanguageCatalog.detectScriptLanguage("שלום לכולם"))
         assertEquals("el", LanguageCatalog.detectScriptLanguage("Καλημέρα σε όλους"))
+        // Shared scripts must stay indeterminate when X omits lang or sends "und"
+        assertEquals("", LanguageCatalog.detectScriptLanguage("Привет всем на платформе"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("Благодаря ви"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("Добро вече"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("مرحبا بكم في هذا الحساب"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("سلام دوستان عزیز، چطورید؟"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("آپ کیسے ہیں؟ اردو ٹویٹ"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("नमस्ते सभी को"))
         assertEquals("", LanguageCatalog.detectScriptLanguage("https://t.co/abc @user #tag Hello world!"))
         assertEquals("", LanguageCatalog.detectScriptLanguage("Hola amigos"))
+        // Explicit lang fields remain authoritative
+        assertEquals("ru", LanguageCatalog.resolveLanguage("ru", "Привет всем"))
+        assertEquals("bg", LanguageCatalog.resolveLanguage("bg", "Благодаря ви"))
+        assertEquals("sr", LanguageCatalog.resolveLanguage("sr", "Добро вече"))
+        assertEquals("ar", LanguageCatalog.resolveLanguage("ar", "مرحبا"))
+        assertEquals("fa", LanguageCatalog.resolveLanguage("fa", "سلام"))
+        assertEquals("ur", LanguageCatalog.resolveLanguage("ur", "اردو"))
+        assertEquals("hi", LanguageCatalog.resolveLanguage("hi", "नमस्ते"))
+    }
+
+    @Test fun `blocking ru preserves undetermined Bulgarian and Serbian posts`() {
+        val f = TimelineFilter(RuleEngine(FilterSettings(
+            cloudEnabled = false,
+            blockLanguages = true,
+            languageFilterAllowlist = false,
+            blockedLanguages = setOf("ru"),
+        ), ""))
+        val ruExplicit = tweetObj("1", "Привет всем", lang = "ru", handle = "ru_user")
+        val bgUnd = tweetObj("2", "Благодаря ви", lang = "und", handle = "bg_user")
+        val srMissing = tweetObj("3", "Добро вече", lang = null, handle = "sr_user")
+        val out = f.filter(envelope(entry(ruExplicit), entry(bgUnd), entry(srMissing)))
+        assertEquals(listOf("ru_user"), out.events.map { it.handle })
+        assertTrue(out.json.contains("\"tweet-2\""))
+        assertTrue(out.json.contains("\"tweet-3\""))
     }
 
     @Test fun `blocklist mode blocks selected languages across legacy, details, reposts, and script fallback`() {
@@ -121,14 +147,16 @@ class LanguageFilterTest {
         val enPost = tweetObj("2", "English post", lang = "en")
         val jaPost = tweetObj("3", "日本語テスト", lang = "ja")
         val esPost = tweetObj("4", "Hola mundo", lang = "es")
-        val arFallback = tweetObj("5", "مرحبا", lang = null)
+        val thFallback = tweetObj("5", "สวัสดีครับ", lang = null)
+        val bgUnd = tweetObj("5b", "Благодаря ви", lang = "und")
         val mediaOnly = tweetObj("6", "https://t.co/xyz 🔥", lang = "und")
         val emptyUnd = tweetObj("7", "", lang = "qme")
 
-        val out = f.filter(envelope(entry(zhPost), entry(enPost), entry(jaPost), entry(esPost), entry(arFallback), entry(mediaOnly), entry(emptyUnd)))
+        val out = f.filter(envelope(entry(zhPost), entry(enPost), entry(jaPost), entry(esPost), entry(thFallback), entry(bgUnd), entry(mediaOnly), entry(emptyUnd)))
         assertEquals(setOf("author3", "author4", "author5"), out.events.map { it.handle }.toSet())
         assertTrue(out.json.contains("\"tweet-1\""))
         assertTrue(out.json.contains("\"tweet-2\""))
+        assertTrue(out.json.contains("\"tweet-5b\""))
         assertTrue(out.json.contains("\"tweet-6\""))
         assertTrue(out.json.contains("\"tweet-7\""))
 

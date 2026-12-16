@@ -70,9 +70,6 @@ object LanguageCatalog {
 
     private val sentinelCodes = setOf("und", "zxx", "qme", "qht", "qam", "qct", "qst", "art")
     private val nonLinguisticTokens = Regex("https?://\\S+|@[A-Za-z0-9_]+|#\\S+")
-    private val urduChars = setOf('ٹ', 'ڈ', 'ڑ', 'ے', 'ں', 'ہ', 'ۂ')
-    private val persianChars = setOf('پ', 'چ', 'ژ', 'گ', 'ک', 'ی')
-    private val ukrainianChars = setOf('і', 'ї', 'є', 'ґ', 'І', 'Ї', 'Є', 'Ґ')
 
     fun byCode(code: String): LanguageEntry? = byCodeMap[normalizeCode(code)]
 
@@ -90,7 +87,7 @@ object LanguageCatalog {
         }
     }
 
-    /** Detects unambiguous non-Latin scripts as a fallback when X omits or marks lang="und". */
+    /** Detects unambiguous single-language scripts when X omits or marks lang="und"; shared scripts stay indeterminate. */
     fun detectScriptLanguage(text: String): String {
         if (text.isBlank()) return ""
         val cleaned = nonLinguisticTokens.replace(text, " ")
@@ -98,7 +95,6 @@ object LanguageCatalog {
         var hangul = 0
         var han = 0
         var thai = 0
-        var devanagari = 0
         var bengali = 0
         var tamil = 0
         var telugu = 0
@@ -113,11 +109,6 @@ object LanguageCatalog {
         var lao = 0
         var georgian = 0
         var armenian = 0
-        var arabic = 0
-        var cyrillic = 0
-        var hasUrdu = false
-        var hasPersian = false
-        var hasUkrainian = false
 
         var offset = 0
         while (offset < cleaned.length) {
@@ -128,7 +119,6 @@ object LanguageCatalog {
                 in 0xAC00..0xD7AF, in 0x1100..0x11FF, in 0x3130..0x318F -> hangul++
                 in 0x4E00..0x9FFF, in 0x3400..0x4DBF -> han++
                 in 0x0E00..0x0E7F -> thai++
-                in 0x0900..0x097F -> devanagari++
                 in 0x0980..0x09FF -> bengali++
                 in 0x0B80..0x0BFF -> tamil++
                 in 0x0C00..0x0C7F -> telugu++
@@ -143,16 +133,6 @@ object LanguageCatalog {
                 in 0x0E80..0x0EFF -> lao++
                 in 0x10A0..0x10FF -> georgian++
                 in 0x0530..0x058F -> armenian++
-                in 0x0600..0x06FF -> {
-                    arabic++
-                    val ch = cp.toChar()
-                    if (ch in urduChars) hasUrdu = true
-                    else if (ch in persianChars) hasPersian = true
-                }
-                in 0x0400..0x04FF -> {
-                    cyrillic++
-                    if (cp.toChar() in ukrainianChars) hasUkrainian = true
-                }
             }
         }
 
@@ -160,7 +140,6 @@ object LanguageCatalog {
             "ja" to kana,
             "ko" to hangul,
             "th" to thai,
-            "hi" to devanagari,
             "bn" to bengali,
             "ta" to tamil,
             "te" to telugu,
@@ -175,8 +154,6 @@ object LanguageCatalog {
             "lo" to lao,
             "ka" to georgian,
             "hy" to armenian,
-            (if (hasUrdu) "ur" else if (hasPersian) "fa" else "ar") to arabic,
-            (if (hasUkrainian) "uk" else "ru") to cyrillic,
             "zh" to if (kana == 0 && hangul == 0) han else 0,
         )
         val best = candidates.maxByOrNull { it.second } ?: return ""

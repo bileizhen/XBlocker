@@ -207,6 +207,59 @@ class BlueVerifiedFilterTest {
         assertTrue(outFallback.json.contains("\"301\""))
     }
 
+    @Test fun `preserves parent inside Android conversationComponents and when reply only sets conversation_id_str`() {
+        // Android conversationComponents array inside itemContent
+        val compParent = tweetObj("500", androidUser(handle = "compparent", blue = true, following = false), androidUserKey = true)
+        val compFollowedReply = tweetObj("501", androidUser(handle = "compfriend", blue = false, following = true), inReplyTo = "500", androidUserKey = true)
+        val compItem = JSONObject().put("entry_id", "conv-comp-1").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put(
+                    "conversationComponents",
+                    JSONArray(
+                        listOf(compParent, compFollowedReply).map { t ->
+                            JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))))
+                        },
+                    ),
+                ),
+            ),
+        )
+        val unfollowedParent = tweetObj("510", androidUser(handle = "compunfollowed", blue = true, following = false), androidUserKey = true)
+        val unfollowedReply = tweetObj("511", androidUser(handle = "compother", blue = false, following = false), inReplyTo = "510", androidUserKey = true)
+        val unfollowedCompItem = JSONObject().put("entry_id", "conv-comp-2").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put(
+                    "conversationComponents",
+                    JSONArray(
+                        listOf(unfollowedParent, unfollowedReply).map { t ->
+                            JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))))
+                        },
+                    ),
+                ),
+            ),
+        )
+        val outComp = filter().filter(envelope(compItem, unfollowedCompItem))
+        assertEquals(listOf("compunfollowed"), outComp.events.map { it.handle })
+        assertTrue(outComp.json.contains("\"conv-comp-1\""))
+        assertFalse(outComp.json.contains("\"conv-comp-2\""))
+
+        // Flat entries where followed reply only carries conversation_id_str pointing to root (no in_reply_to_status_id_str)
+        val convRoot = tweetObj("600", webUser(handle = "convroot", blue = true, following = false))
+        val followedConvReply = tweetObj("601", webUser(handle = "convfriend", blue = false, following = true)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "600")
+        }
+        val strangerConvBlueReply = tweetObj("602", webUser(handle = "convstrangerblue", blue = true, following = false)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "600")
+        }
+        val outConv = filter().filter(envelope(entry(convRoot), entry(followedConvReply), entry(strangerConvBlueReply)))
+        assertEquals(listOf("convstrangerblue"), outConv.events.map { it.handle })
+        assertTrue(outConv.json.contains("\"tweet-600\""))
+        assertTrue(outConv.json.contains("\"tweet-601\""))
+    }
+
     @Test fun `quote tweet by followed user of non-followed blue is preserved`() {
         val quotedBlue = tweetObj("400", webUser(handle = "quotedblue", blue = true, following = false))
         val followedQuote = tweetObj("401", webUser(handle = "friend", blue = false, following = true))
