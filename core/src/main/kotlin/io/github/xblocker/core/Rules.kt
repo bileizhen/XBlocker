@@ -17,6 +17,16 @@ data class FilterSettings(
     val blockReposts: Boolean = false,
     val preserveProfileReposts: Boolean = true,
     val blockKeywordTweets: Boolean = false,
+    val blockNonFollowedBlue: Boolean = false,
+    val blockNonFollowedBlueReplies: Boolean = true,
+    val preserveFollowedBlueReplies: Boolean = true,
+    val blockNameChars: Boolean = false,
+    val nameCharPresets: Set<String> = emptySet(),
+    val nameCharSymbols: Set<String> = emptySet(),
+    val blockLanguages: Boolean = false,
+    val languageFilterAllowlist: Boolean = false,
+    val blockedLanguages: Set<String> = emptySet(),
+    val allowedLanguages: Set<String> = emptySet(),
 )
 
 object RuleParser {
@@ -57,9 +67,27 @@ object RuleParser {
     fun handle(value: String): String = value.trim().removePrefix("@").lowercase(Locale.ROOT)
 }
 
-data class Tweet(val id: String, val text: String, val name: String = "", val handle: String = "", val isReply: Boolean = false,
-    val urls: List<String> = emptyList())
-data class Match(val reason: String, val rule: String, val category: String)
+data class Tweet(
+    val id: String,
+    val text: String,
+    val name: String = "",
+    val handle: String = "",
+    val isReply: Boolean = false,
+    val urls: List<String> = emptyList(),
+    val isBlueVerified: Boolean = false,
+    val isFollowing: Boolean = false,
+    val isSelf: Boolean = false,
+    val inReplyToStatusId: String = "",
+    val conversationId: String = "",
+    val repostedAuthorName: String = "",
+    val repostedAuthorHandle: String = "",
+    val repostedAuthorBlueVerified: Boolean = false,
+    val repostedAuthorFollowing: Boolean = false,
+    val repostedAuthorSelf: Boolean = false,
+    val hasRepostedTweet: Boolean = false,
+    val lang: String = "",
+)
+data class Match(val reason: String, val rule: String, val category: String, val targetHandle: String = "")
 
 /** Java Pattern is bounded by a shared character-access budget for each tweet. */
 private class Budget(val deadline: Long = System.nanoTime() + 20_000_000L, var remaining: Int = 250_000)
@@ -81,6 +109,22 @@ class RuleEngine(val settings: FilterSettings, cloudText: String) {
     val categories: Map<String, Int>
     val count: Int get() = compiled.size
     private val whitelist = settings.whitelist.map(RuleParser::handle).toSet()
+    private val activeNamePresets = settings.nameCharPresets.filter { it in NameSymbolDictionary.presetIds }
+    private val activeNameSymbols = settings.nameCharSymbols.asSequence()
+        .map { it.take(NameSymbolDictionary.MAX_SYMBOL_LENGTH) }
+        .filter { it.isNotEmpty() && !it.all { c -> c == ' ' || c == '\t' || c == '\r' || c == '\n' } }
+        .take(NameSymbolDictionary.MAX_SYMBOLS)
+        .map { raw -> raw to NameSymbolDictionary.normalizeForSymbolMatch(raw).lowercase(Locale.ROOT) }
+        .filter { it.second.isNotEmpty() }
+        .toList()
+    private val activeBlockedLanguages = settings.blockedLanguages
+        .map(LanguageCatalog::normalizeCode)
+        .filter { it.isNotEmpty() }
+        .toSet()
+    private val activeAllowedLanguages = settings.allowedLanguages
+        .map(LanguageCatalog::normalizeCode)
+        .filter { it.isNotEmpty() }
+        .toSet()
 
     init {
         val parsedCloud = RuleParser.parse(cloudText)
@@ -109,9 +153,74 @@ class RuleEngine(val settings: FilterSettings, cloudText: String) {
         }
     }
 
+    fun isWhitelisted(handle: String): Boolean = RuleParser.handle(handle).let { it.isNotEmpty() && it in whitelist }
+
+    fun matchNameChars(tweet: Tweet): Match? {
+        if (!settings.enabled || !settings.blockNameChars ||
+            (activeNamePresets.isEmpty() && activeNameSymbols.isEmpty())) return null
+        if (!isWhitelisted(tweet.handle)) {
+            NameSymbolDictionary.findMatch(tweet.name.take(512), activeNamePresets, activeNameSymbols)
+                ?.let { return Match("昵称", it, "名称字符", tweet.handle) }
+            NameSymbolDictionary.findMatch(tweet.handle.take(128), activeNamePresets, activeNameSymbols)
+                ?.let { return Match("用户名", it, "名称字符", tweet.handle) }
+        }
+        if (tweet.hasRepostedTweet && !isWhitelisted(tweet.repostedAuthorHandle)) {
+            NameSymbolDictionary.findMatch(tweet.repostedAuthorName.take(512), activeNamePresets, activeNameSymbols)
+                ?.let { return Match("昵称", it, "名称字符", tweet.repostedAuthorHandle) }
+            NameSymbolDictionary.findMatch(tweet.repostedAuthorHandle.take(128), activeNamePresets, activeNameSymbols)
+                ?.let { return Match("用户名", it, "名称字符", tweet.repostedAuthorHandle) }
+        }
+        return null
+    }
+
+    fun matchNonFollowedBlue(
+        tweet: Tweet,
+        repostedByFollowed: Boolean = false,
+        repliedByFollowed: Boolean = false,
+    ): Match? {
+        if (!settings.enabled || !settings.blockNonFollowedBlue || repostedByFollowed) return null
+        if (settings.preserveFollowedBlueReplies && repliedByFollowed) return null
+        if (!tweet.hasRepostedTweet && tweet.isReply && !settings.blockNonFollowedBlueReplies) return null
+        if (tweet.isFollowing || tweet.isSelf || isWhitelisted(tweet.handle)) return null
+        if (tweet.hasRepostedTweet) {
+            if (tweet.repostedAuthorFollowing || tweet.repostedAuthorSelf || isWhitelisted(tweet.repostedAuthorHandle)) {
+                return null
+            }
+            if (tweet.repostedAuthorBlueVerified || tweet.isBlueVerified) {
+                val target = if (tweet.repostedAuthorBlueVerified && tweet.repostedAuthorHandle.isNotBlank()) {
+                    tweet.repostedAuthorHandle
+                } else tweet.handle
+                return Match("未关注蓝色认证", "is_blue_verified", "蓝色认证", target)
+            }
+            return null
+        }
+        return if (tweet.isBlueVerified) Match("未关注蓝色认证", "is_blue_verified", "蓝色认证", tweet.handle) else null
+    }
+
+    fun matchLanguage(tweet: Tweet): Match? {
+        if (!settings.enabled || !settings.blockLanguages) return null
+        if (isWhitelisted(tweet.handle)) return null
+        if (tweet.hasRepostedTweet && isWhitelisted(tweet.repostedAuthorHandle)) return null
+        val resolved = LanguageCatalog.resolveLanguage(tweet.lang, tweet.text)
+        if (resolved.isEmpty()) return null
+        val blocked = if (settings.languageFilterAllowlist) {
+            activeAllowedLanguages.isNotEmpty() && resolved !in activeAllowedLanguages
+        } else {
+            resolved in activeBlockedLanguages
+        }
+        if (!blocked) return null
+        val target = if (tweet.hasRepostedTweet && tweet.repostedAuthorHandle.isNotBlank()) {
+            tweet.repostedAuthorHandle
+        } else tweet.handle
+        return Match("语言", "lang:$resolved", "语言过滤", target)
+    }
+
     fun match(tweet: Tweet): Match? {
+        if (!settings.enabled) return null
+        matchNameChars(tweet)?.let { return it }
+        matchLanguage(tweet)?.let { return it }
         val inReplyScope = !settings.onlyReplies || tweet.isReply
-        if (!settings.enabled || RuleParser.handle(tweet.handle) in whitelist ||
+        if (RuleParser.handle(tweet.handle) in whitelist ||
             (!inReplyScope && !settings.blockKeywordTweets)) return null
         val fields = buildList {
             add("正文" to RuleParser.clean(tweet.text, 32_768))

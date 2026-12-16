@@ -52,7 +52,7 @@ class Repository(context: Context) {
         val previous = diagnostics()
         for (key in json.keys()) if (key in setOf("version", "moduleVersion", "moduleCode", "loadingMode", "hooks", "adapter", "pid", "fg", "seen", "filtered", "error", "responses", "rules", "rejected", "probe", "mediaDownload", "mediaScan",
                 "sspAds", "sspScan", "sspPolicyCalls", "sspSlots", "sspBlocked",
-                "envelopes", "jsonParsed", "entriesArrays", "entriesInspected", "tweets", "texts", "replies", "promoted", "reposts", "blocked")) previous.put(key, json.opt(key))
+                "envelopes", "jsonParsed", "entriesArrays", "entriesInspected", "tweets", "texts", "replies", "promoted", "reposts", "blueVerified", "blocked")) previous.put(key, json.opt(key))
         previous.put("lastSeen", System.currentTimeMillis())
         val history = HistoryStore.append(history(), json.optJSONArray("events"), System.currentTimeMillis())
         commitAndShare(prefs.edit().putString("diagnostics", previous.toString()).putString("history", history.records.toString())

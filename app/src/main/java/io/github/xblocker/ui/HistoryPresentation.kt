@@ -7,7 +7,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 
-internal enum class HistoryFilter { All, Rules, Promoted, VideoAds, Reposts }
+internal enum class HistoryFilter { All, Rules, BlueVerified, Promoted, VideoAds, Reposts }
 
 internal data class HistoryRecord(
     val key: String,
@@ -22,9 +22,11 @@ internal data class HistoryRecord(
         category == "视频广告" || reason == "视频广告" -> HistoryFilter.VideoAds
         category == "推广" || reason == "推广广告" -> HistoryFilter.Promoted
         category == "转帖" || reason == "时间线转帖" -> HistoryFilter.Reposts
+        category == "蓝色认证" || reason == "未关注蓝色认证" ||
+            category == "蓝勾" || reason == "非关注蓝勾" -> HistoryFilter.BlueVerified
         else -> HistoryFilter.Rules
     }
-    val canAllowlist: Boolean get() = kind == HistoryFilter.Rules && handle.isNotBlank()
+    val canAllowlist: Boolean get() = (kind == HistoryFilter.Rules || kind == HistoryFilter.BlueVerified) && handle.isNotBlank()
     val normalizedHandle: String get() = RuleParser.handle(handle)
     fun matches(query: String): Boolean {
         val needle = query.trim().lowercase(Locale.ROOT)

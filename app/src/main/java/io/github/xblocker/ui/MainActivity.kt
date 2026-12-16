@@ -416,6 +416,31 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                         item {
                             Card {
                                 BasicComponent(title = resources.getString(R.string.custom_rules), summary = resources.getString(R.string.rules_one_keyword_or_regex_i_per, RuleParser.parse(state.settings.customRules).size), onClick = { edit("custom") }, endActions = { Text(resources.getString(R.string.edit)) })
+                                BasicComponent(
+                                    title = resources.getString(R.string.name_char_filter),
+                                    summary = if (state.settings.blockNameChars) {
+                                        resources.getString(R.string.name_char_filter_entry_summary, state.settings.nameCharPresets.size, state.settings.nameCharSymbols.size)
+                                    } else {
+                                        resources.getString(R.string.name_char_filter_entry_disabled, state.settings.nameCharPresets.size + state.settings.nameCharSymbols.size)
+                                    },
+                                    onClick = { if (backStack.size == 1) backStack = backStack + 10 },
+                                    endActions = { Text(resources.getString(R.string.edit)) },
+                                )
+                                val langCount = if (state.settings.languageFilterAllowlist) {
+                                    state.settings.allowedLanguages.size
+                                } else {
+                                    state.settings.blockedLanguages.size
+                                }
+                                BasicComponent(
+                                    title = resources.getString(R.string.language_filter),
+                                    summary = when {
+                                        !state.settings.blockLanguages -> resources.getString(R.string.language_filter_entry_disabled, langCount)
+                                        state.settings.languageFilterAllowlist -> resources.getString(R.string.language_filter_entry_allowlist, langCount)
+                                        else -> resources.getString(R.string.language_filter_entry_blocklist, langCount)
+                                    },
+                                    onClick = { if (backStack.size == 1) backStack = backStack + 11 },
+                                    endActions = { Text(resources.getString(R.string.edit)) },
+                                )
                                 BasicComponent(title = resources.getString(R.string.allowlist), summary = resources.getString(R.string.accounts_exact_username_matching, state.settings.whitelist.size), onClick = { edit("whitelist") }, endActions = { Text(resources.getString(R.string.edit)) })
                                 BasicComponent(title = resources.getString(R.string.test_rules), summary = resources.getString(R.string.enter_content_to_see_whether_and_why), onClick = { preview = true }, endActions = { Text(resources.getString(R.string.test)) })
                             }
@@ -440,6 +465,8 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                     4 -> settingsItems(context, resources,
                         state = state, vm = vm,
                         onOpenTheme = { if (backStack.size == 1) backStack = backStack + 5 },
+                        onOpenNameFilter = { if (backStack.size == 1) backStack = backStack + 10 },
+                        onOpenLanguageFilter = { if (backStack.size == 1) backStack = backStack + 11 },
                         onOpenDiagnostics = { if (backStack.size == 1) backStack = backStack + 7 },
                         onOpenAbout = { if (backStack.size == 1) backStack = backStack + 6 },
                         onToggleFluidCloud = ::toggleFluidCloud,
@@ -512,6 +539,8 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                 entry(7) { pageContent(7, Modifier.fillMaxSize()) }
                 entry(8) { AboutDocumentScreen(privacy = false, onBack = ::navigateBack) }
                 entry(9) { AboutDocumentScreen(privacy = true, onBack = ::navigateBack) }
+                entry(10) { NameFilterScreen(state = state, vm = vm, enableBlur = options.blur, onBack = ::navigateBack) }
+                entry(11) { LanguageFilterScreen(state = state, vm = vm, enableBlur = options.blur, onBack = ::navigateBack) }
             },
         )
         // Registered after NavDisplay so disabling prediction consumes the gesture
@@ -691,6 +720,8 @@ private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) 
     var name by rememberSaveable { mutableStateOf("") }
     var handle by rememberSaveable { mutableStateOf("") }
     var reply by rememberSaveable { mutableStateOf(true) }
+    var blueVerified by rememberSaveable { mutableStateOf(false) }
+    var following by rememberSaveable { mutableStateOf(false) }
     var result by rememberSaveable { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     SuperDialog(show = show, title = resources.getString(R.string.test_rules), onDismissRequest = onDismiss) {
@@ -699,10 +730,21 @@ private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) 
             TextField(value = name, onValueChange = { name = it.take(512); result = "" }, label = resources.getString(R.string.display_name_optional), singleLine = true)
             TextField(value = handle, onValueChange = { handle = it.take(128); result = "" }, label = resources.getString(R.string.username_optional), singleLine = true)
             SuperSwitch(title = resources.getString(R.string.this_is_a_reply), checked = reply, onCheckedChange = { reply = it; result = "" })
+            SuperSwitch(title = resources.getString(R.string.preview_blue_verified), checked = blueVerified, onCheckedChange = { blueVerified = it; result = "" })
+            SuperSwitch(title = resources.getString(R.string.preview_following), checked = following, onCheckedChange = { following = it; result = "" })
             if (result.isNotEmpty()) Text(result, fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
             TextButton(resources.getString(R.string.check_for_a_match), onClick = { scope.launch {
-                val hit = withContext(Dispatchers.Default) { state.engine.match(Tweet("preview", text, name, handle, reply)) }
-                result = hit?.let { resources.getString(R.string.will_be_filtered_n, io.github.xblocker.i18n.LocalizedText.resolve(context, it.reason), it.rule) } ?: resources.getString(R.string.will_be_kept_considering_the_main_switch)
+                val hit = withContext(Dispatchers.Default) {
+                    val tweet = Tweet("preview", text, name, handle, reply, isBlueVerified = blueVerified, isFollowing = following)
+                    state.engine.match(tweet) ?: state.engine.matchNonFollowedBlue(tweet)
+                }
+                result = hit?.let {
+                    resources.getString(
+                        R.string.will_be_filtered_n,
+                        io.github.xblocker.i18n.LocalizedText.resolve(context, it.reason),
+                        io.github.xblocker.i18n.LocalizedText.resolve(context, it.rule),
+                    )
+                } ?: resources.getString(R.string.will_be_kept_considering_the_main_switch)
             } }, modifier = Modifier.fillMaxWidth())
         }
     }
