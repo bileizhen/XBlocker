@@ -216,52 +216,165 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             // Cursors and non-tweet recommendations must remain intact.
             val entryId = entry.optString("entryId").ifBlank { entry.optString("entry_id") }
             if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
+            val components = findConversationComponents(item)
+            if (components != null) {
+                val entrySspSlot = isSspSlot(item) || isSspSlot(content)
+                val entryPromoted = entrySspSlot || hasPromotedMetadata(item, content)
+                if (entryPromoted) {
+                    stats.promoted.incrementAndGet()
+                    if (engine.settings.blockPromoted) {
+                        val firstContainer = findTweetContainer(item, 0)
+                        val firstResult = firstContainer?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
+                        val firstTweet = firstResult?.let(::readTweet)
+                        val match = if (entrySspSlot) Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
+                            else Match("推广广告", "promotedMetadata", "推广")
+                        stats.blocked.incrementAndGet()
+                        entries.remove(i)
+                        events += BlockEvent(
+                            firstTweet?.id?.takeIf { it.isNotBlank() } ?: entryId,
+                            match.targetHandle.ifBlank { firstTweet?.handle.orEmpty() },
+                            match.reason,
+                            match.rule,
+                            match.category,
+                        )
+                        continue
+                    }
+                }
+                val originalCount = components.length()
+                for (j in components.length() - 1 downTo 0) {
+                    val component = components.optJSONObject(j) ?: continue
+                    if (component.has("cursorType") || component.has("cursor_type")) continue
+                    val compInner = component.optJSONObject("conversationTweetComponent")
+                        ?: component.optJSONObject("conversation_tweet_component")
+                    val container = findTweetContainer(component, 0)
+                    val compSspSlot = isSspSlot(component) || (compInner != null && isSspSlot(compInner))
+                    val compContexts = listOfNotNull(container, compInner, component)
+                    val socialContexts = compContexts + listOf(item, content)
+                    val focalContexts = if (originalCount == 1) socialContexts else compContexts
+                    val hit = evaluateContainer(
+                        container = container,
+                        sspSlot = compSspSlot,
+                        promotedContexts = compContexts,
+                        socialContexts = socialContexts,
+                        focalContexts = focalContexts,
+                        allowReposts = allowReposts,
+                        allowBlueFilter = allowBlueFilter,
+                        repliedByFollowedIds = repliedByFollowedIds,
+                    )
+                    if (hit != null) {
+                        if (hit.match.category == "蓝色认证") stats.blueVerified.incrementAndGet()
+                        stats.blocked.incrementAndGet()
+                        components.remove(j)
+                        events += BlockEvent(
+                            hit.tweet?.id?.takeIf { it.isNotBlank() } ?: entryId,
+                            hit.match.targetHandle.ifBlank { hit.tweet?.handle.orEmpty() },
+                            hit.match.reason,
+                            hit.match.rule,
+                            hit.match.category,
+                        )
+                    }
+                }
+                if (originalCount > 0 && components.length() == 0) entries.remove(i)
+                continue
+            }
             val container = findTweetContainer(item, 0)
-            val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
-            val tweet = result?.let(::readTweet)
-            if (tweet != null) {
-                stats.tweets.incrementAndGet()
-                if (tweet.text.isNotBlank()) stats.texts.incrementAndGet()
-                if (tweet.isReply) stats.replies.incrementAndGet()
-            }
+            val contexts = listOfNotNull(container, item, content)
             val sspSlot = isSspSlot(item) || isSspSlot(content)
-            val promoted = sspSlot || container?.optJSONObject("promotedMetadata") != null || container?.optJSONObject("tweetPromotedMetadata") != null ||
-                container?.optJSONObject("promoted_metadata") != null ||
-                item.optJSONObject("promotedMetadata") != null || content.optJSONObject("promotedMetadata") != null ||
-                item.optJSONObject("promoted_metadata") != null ||
-                result?.optJSONObject("promoted_content") != null || result?.optJSONObject("legacy")?.optJSONObject("promoted_content") != null
-            if (promoted) stats.promoted.incrementAndGet()
-            val repostSignal = if (container != null && tweet != null) repostSignal(result, container, item, content) else null
-            if (repostSignal != null) stats.reposts.incrementAndGet()
-            val hasSocialRetweet = if (container != null) hasSocialContextRetweet(container, item, content) else hasSocialContextRetweet(item, content)
-            val repostedByFollowed = if (tweet != null) {
-                (tweet.hasRepostedTweet && (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle))) ||
-                    (!tweet.hasRepostedTweet && hasSocialRetweet)
-            } else false
-            val repliedByFollowed = tweet != null && tweet.id.isNotBlank() && tweet.id in repliedByFollowedIds
-            val focal = if (container != null) isFocalTweet(item, content, container) else isFocalTweet(item, content)
-            val hit = when {
-                engine.settings.blockPromoted && sspSlot -> Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
-                engine.settings.blockPromoted && promoted -> Match("推广广告", "promotedMetadata", "推广")
-                engine.settings.blockReposts && allowReposts && repostSignal != null -> Match("时间线转帖", repostSignal, "转帖")
-                else -> tweet?.let(engine::match)
-                    ?: if (allowBlueFilter && !focal && tweet != null) {
-                        engine.matchNonFollowedBlue(tweet, repostedByFollowed, repliedByFollowed)
-                    } else null
-            }
+            val hit = evaluateContainer(
+                container = container,
+                sspSlot = sspSlot,
+                promotedContexts = contexts,
+                socialContexts = contexts,
+                focalContexts = contexts,
+                allowReposts = allowReposts,
+                allowBlueFilter = allowBlueFilter,
+                repliedByFollowedIds = repliedByFollowedIds,
+            )
             if (hit != null) {
-                if (hit.category == "蓝色认证") stats.blueVerified.incrementAndGet()
+                if (hit.match.category == "蓝色认证") stats.blueVerified.incrementAndGet()
                 stats.blocked.incrementAndGet()
                 entries.remove(i)
                 events += BlockEvent(
-                    tweet?.id?.takeIf { it.isNotBlank() } ?: entryId,
-                    hit.targetHandle.ifBlank { tweet?.handle.orEmpty() },
-                    hit.reason,
-                    hit.rule,
-                    hit.category,
+                    hit.tweet?.id?.takeIf { it.isNotBlank() } ?: entryId,
+                    hit.match.targetHandle.ifBlank { hit.tweet?.handle.orEmpty() },
+                    hit.match.reason,
+                    hit.match.rule,
+                    hit.match.category,
                 )
             }
         }
+    }
+
+    private data class ContainerHit(val match: Match, val tweet: Tweet?)
+
+    private fun evaluateContainer(
+        container: JSONObject?,
+        sspSlot: Boolean,
+        promotedContexts: List<JSONObject>,
+        socialContexts: List<JSONObject>,
+        focalContexts: List<JSONObject>,
+        allowReposts: Boolean,
+        allowBlueFilter: Boolean,
+        repliedByFollowedIds: Set<String>,
+    ): ContainerHit? {
+        val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
+        val tweet = result?.let(::readTweet)
+        if (tweet != null) {
+            stats.tweets.incrementAndGet()
+            if (tweet.text.isNotBlank()) stats.texts.incrementAndGet()
+            if (tweet.isReply) stats.replies.incrementAndGet()
+        }
+        val promoted = sspSlot || hasPromotedMetadata(*promotedContexts.toTypedArray()) || hasResultPromoted(result)
+        if (promoted) stats.promoted.incrementAndGet()
+        val repostSignal = if (container != null && tweet != null) repostSignal(result, *socialContexts.toTypedArray()) else null
+        if (repostSignal != null) stats.reposts.incrementAndGet()
+        val hasSocialRetweet = hasSocialContextRetweet(*socialContexts.toTypedArray())
+        val repostedByFollowed = if (tweet != null) {
+            (tweet.hasRepostedTweet && (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle))) ||
+                (!tweet.hasRepostedTweet && hasSocialRetweet)
+        } else false
+        val repliedByFollowed = tweet != null && tweet.id.isNotBlank() && tweet.id in repliedByFollowedIds
+        val focal = isFocalTweet(*focalContexts.toTypedArray())
+        val hit = when {
+            engine.settings.blockPromoted && sspSlot -> Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
+            engine.settings.blockPromoted && promoted -> Match("推广广告", "promotedMetadata", "推广")
+            engine.settings.blockReposts && allowReposts && repostSignal != null -> Match("时间线转帖", repostSignal, "转帖")
+            else -> tweet?.let(engine::match)
+                ?: if (allowBlueFilter && !focal && tweet != null) {
+                    engine.matchNonFollowedBlue(tweet, repostedByFollowed, repliedByFollowed)
+                } else null
+        }
+        return hit?.let { ContainerHit(it, tweet) }
+    }
+
+    private fun findConversationComponents(node: JSONObject, depth: Int = 0): JSONArray? {
+        node.optJSONArray("conversationComponents")?.let { return it }
+        node.optJSONArray("conversation_components")?.let { return it }
+        if (depth >= 3 || node.optJSONObject("tweetResult") != null || node.optJSONObject("tweet_results") != null) return null
+        for (key in listOf("content", "itemContent", "item")) {
+            node.optJSONObject(key)?.let { child ->
+                findConversationComponents(child, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun hasPromotedMetadata(vararg contexts: JSONObject?): Boolean = contexts.any { ctx ->
+        ctx != null && (
+            ctx.optJSONObject("promotedMetadata") != null ||
+            ctx.optJSONObject("tweetPromotedMetadata") != null ||
+            ctx.optJSONObject("promoted_metadata") != null ||
+            ctx.optJSONObject("tweet_promoted_metadata") != null
+        )
+    }
+
+    private fun hasResultPromoted(result: JSONObject?): Boolean {
+        if (result == null) return false
+        val unwrapped = unwrapTweet(result)
+        return result.optJSONObject("promoted_content") != null ||
+            result.optJSONObject("legacy")?.optJSONObject("promoted_content") != null ||
+            unwrapped?.optJSONObject("promoted_content") != null ||
+            unwrapped?.optJSONObject("legacy")?.optJSONObject("promoted_content") != null
     }
 
     /** Exact outer timeline type only. Never inspect quoted posts, captions, cards or media. */
@@ -312,7 +425,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             is JSONObject -> {
                 if (node.optJSONObject("tweetResult") != null || node.optJSONObject("tweet_results") != null) return node
                 for (key in node.keys().asSequence().toList()) {
-                    if (key in setOf("quoted_status_result", "retweeted_status_result", "user_results", "user_result")) continue
+                    if (key in EMBEDDED_TWEET_KEYS) continue
                     findTweetContainer(node.opt(key), depth + 1)?.let { return it }
                 }
             }
@@ -330,15 +443,11 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     return
                 }
                 for (key in node.keys().asSequence().toList()) {
-                    if (key in setOf(
-                            "quoted_status_result", "quotedPostResults", "quoted_tweet_results",
-                            "retweeted_status_result", "repostedStatusResults", "user_results", "user_result",
-                        )
-                    ) continue
+                    if (key in EMBEDDED_TWEET_KEYS) continue
                     collectTweetContainers(node.opt(key), depth + 1, out)
                 }
             }
-            is JSONArray -> for (i in 0 until minOf(node.length(), 40)) {
+            is JSONArray -> for (i in 0 until node.length()) {
                 collectTweetContainers(node.opt(i), depth + 1, out)
             }
         }
@@ -509,5 +618,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         const val MAX_CHARS = 8 * 1024 * 1024
         // Parser fallbacks have no request URL; profile timelines are nested under a user.
         private val PROFILE_KEYS = setOf("user", "user_result", "user_results", "profile_timeline", "profile_timeline_v2")
+        private val EMBEDDED_TWEET_KEYS = setOf(
+            "quoted_status_result", "quotedPostResults", "quoted_tweet_results",
+            "retweeted_status_result", "repostedStatusResults", "user_results", "user_result",
+        )
     }
 }

@@ -413,6 +413,8 @@
     <string name="dict_no_matches">"No dictionary entries match your search"</string>
     <string name="preview_blue_verified">"Blue-verified account"</string>
     <string name="preview_following">"Following this account"</string>
+    <string name="preview_language">"Tweet language"</string>
+    <string name="preview_language_auto">"Auto (detect from text)"</string>
     <string name="category_language_filter">"Language filter"</string>
     <string name="field_language">"Language"</string>
     <string name="language_filter">"Language filter"</string>

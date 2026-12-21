@@ -413,6 +413,8 @@
     <string name="dict_no_matches">"未找到符合的字典項目"</string>
     <string name="preview_blue_verified">"藍色認證帳號"</string>
     <string name="preview_following">"已關注該帳號"</string>
+    <string name="preview_language">"推文語言"</string>
+    <string name="preview_language_auto">"自動（依正文偵測）"</string>
     <string name="category_language_filter">"語言過濾"</string>
     <string name="field_language">"語言"</string>
     <string name="language_filter">"語言過濾"</string>

@@ -413,6 +413,8 @@
     <string name="dict_no_matches">"未找到匹配的字典条目"</string>
     <string name="preview_blue_verified">"蓝色认证账号"</string>
     <string name="preview_following">"已关注该账号"</string>
+    <string name="preview_language">"推文语言"</string>
+    <string name="preview_language_auto">"自动（按正文检测）"</string>
     <string name="category_language_filter">"语言过滤"</string>
     <string name="field_language">"语言"</string>
     <string name="language_filter">"语言过滤"</string>

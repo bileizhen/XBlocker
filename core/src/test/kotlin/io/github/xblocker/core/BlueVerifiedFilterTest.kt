@@ -244,7 +244,13 @@ class BlueVerifiedFilterTest {
         val outComp = filter().filter(envelope(compItem, unfollowedCompItem))
         assertEquals(listOf("compunfollowed"), outComp.events.map { it.handle })
         assertTrue(outComp.json.contains("\"conv-comp-1\""))
-        assertFalse(outComp.json.contains("\"conv-comp-2\""))
+        assertTrue(outComp.json.contains("\"500\""))
+        assertTrue(outComp.json.contains("\"501\""))
+        // Only the matched unfollowed blue component is removed; the non-blue reply remains intact.
+        assertFalse(outComp.json.contains("\"compunfollowed\""))
+        assertTrue(outComp.json.contains("\"compother\""))
+        assertTrue(outComp.json.contains("\"rest_id\":\"511\""))
+        assertFalse(outComp.json.contains("\"rest_id\":\"510\""))
 
         // Flat entries where followed reply only carries conversation_id_str pointing to root (no in_reply_to_status_id_str)
         val convRoot = tweetObj("600", webUser(handle = "convroot", blue = true, following = false))
@@ -258,6 +264,84 @@ class BlueVerifiedFilterTest {
         assertEquals(listOf("convstrangerblue"), outConv.events.map { it.handle })
         assertTrue(outConv.json.contains("\"tweet-600\""))
         assertTrue(outConv.json.contains("\"tweet-601\""))
+    }
+
+    @Test fun `filters each component inside Android conversationComponents for blue, name-char, language, and keyword rules`() {
+        fun compEntry(entryId: String, vararg tweets: JSONObject): JSONObject =
+            JSONObject().put("entry_id", entryId).put(
+                "content",
+                JSONObject().put(
+                    "itemContent",
+                    JSONObject().put(
+                        "conversationComponents",
+                        JSONArray(
+                            tweets.map { t ->
+                                JSONObject().put(
+                                    "conversationTweetComponent",
+                                    JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))),
+                                )
+                            },
+                        ),
+                    ),
+                ),
+            )
+
+        // Normal first tweet followed by unfollowed blue reply -> removes only the trailing blue reply
+        val normalParent = tweetObj("700", androidUser(handle = "normalparent", blue = false, following = false), androidUserKey = true)
+        val trailingBlueReply = tweetObj("701", androidUser(handle = "trailingblue", blue = true, following = false), inReplyTo = "700", androidUserKey = true)
+        val blueFollowedParent = tweetObj("710", androidUser(handle = "exemptparent", blue = true, following = false), androidUserKey = true)
+        val followedReply = tweetObj("711", androidUser(handle = "myfriend", blue = false, following = true), inReplyTo = "710", androidUserKey = true)
+        val trailingBlueAfterFollowed = tweetObj("712", androidUser(handle = "bluebot", blue = true, following = false), inReplyTo = "711", androidUserKey = true)
+        val allBlueA = tweetObj("720", androidUser(handle = "allblue1", blue = true, following = false), androidUserKey = true)
+        val allBlueB = tweetObj("721", androidUser(handle = "allblue2", blue = true, following = false), inReplyTo = "720", androidUserKey = true)
+
+        val outBlue = filter().filter(
+            envelope(
+                compEntry("conv-normal-then-blue", normalParent, trailingBlueReply),
+                compEntry("conv-exempt-plus-blue", blueFollowedParent, followedReply, trailingBlueAfterFollowed),
+                compEntry("conv-all-blue", allBlueA, allBlueB),
+            ),
+        )
+        assertEquals(setOf("trailingblue", "bluebot", "allblue1", "allblue2"), outBlue.events.map { it.handle }.toSet())
+        assertTrue(outBlue.json.contains("\"700\""))
+        assertFalse(outBlue.json.contains("\"701\""))
+        assertTrue(outBlue.json.contains("\"710\""))
+        assertTrue(outBlue.json.contains("\"711\""))
+        assertFalse(outBlue.json.contains("\"712\""))
+        assertFalse(outBlue.json.contains("\"conv-all-blue\""))
+
+        // Non-first components matched by name symbols, language filter, and keyword rules
+        val cleanFirst = tweetObj("800", androidUser(handle = "cleanuser", name = "Clean", blue = false, following = false), text = "hello", androidUserKey = true).apply {
+            getJSONObject("legacy").put("lang", "zh")
+        }
+        val symbolSecond = tweetObj("801", androidUser(handle = "symuser", name = "★Spammer", blue = false, following = false), text = "ok", inReplyTo = "800", androidUserKey = true).apply {
+            getJSONObject("legacy").put("lang", "zh")
+        }
+        val langThird = tweetObj("802", androidUser(handle = "enuser", name = "Plain", blue = false, following = false), text = "Hello world", inReplyTo = "800", androidUserKey = true).apply {
+            getJSONObject("legacy").put("lang", "en")
+        }
+        val keywordFourth = tweetObj("803", androidUser(handle = "kwuser", name = "Plain", blue = false, following = false), text = "badword here", inReplyTo = "800", androidUserKey = true).apply {
+            getJSONObject("legacy").put("lang", "zh")
+        }
+        val multiRuleFilter = TimelineFilter(
+            RuleEngine(
+                FilterSettings(
+                    cloudEnabled = false,
+                    customRules = "badword",
+                    blockNameChars = true,
+                    nameCharSymbols = setOf("★"),
+                    blockLanguages = true,
+                    blockedLanguages = setOf("en"),
+                ),
+                "",
+            ),
+        )
+        val outMulti = multiRuleFilter.filter(envelope(compEntry("conv-multi", cleanFirst, symbolSecond, langThird, keywordFourth)))
+        assertEquals(setOf("symuser", "enuser", "kwuser"), outMulti.events.map { it.handle }.toSet())
+        assertTrue(outMulti.json.contains("\"800\""))
+        assertFalse(outMulti.json.contains("\"801\""))
+        assertFalse(outMulti.json.contains("\"802\""))
+        assertFalse(outMulti.json.contains("\"803\""))
     }
 
     @Test fun `quote tweet by followed user of non-followed blue is preserved`() {

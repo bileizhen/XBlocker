@@ -66,6 +66,10 @@ import androidx.navigation3.ui.NavDisplay
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import io.github.xblocker.core.FilterSettings
+import io.github.xblocker.core.LanguageCatalog
+import io.github.xblocker.core.Match
+import io.github.xblocker.core.RuleEngine
 import io.github.xblocker.core.RuleParser
 import io.github.xblocker.core.Tweet
 import io.github.xblocker.data.OemSettings
@@ -712,6 +716,38 @@ internal fun stripVersionHeadings(version: String, notes: String): String {
 
 private val sectionTitleMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
 
+internal fun previewLanguageCodes(settings: FilterSettings): List<String> {
+    val extra = (settings.blockedLanguages + settings.allowedLanguages)
+        .map(LanguageCatalog::normalizeCode)
+        .filter { it.isNotEmpty() && it !in LanguageCatalog.allCodes }
+        .distinct()
+        .sorted()
+    return listOf("") + LanguageCatalog.languages.map { it.code } + extra
+}
+
+internal fun evaluatePreviewTweet(
+    engine: RuleEngine,
+    text: String,
+    name: String = "",
+    handle: String = "",
+    isReply: Boolean = true,
+    isBlueVerified: Boolean = false,
+    isFollowing: Boolean = false,
+    lang: String = "",
+): Match? {
+    val tweet = Tweet(
+        id = "preview",
+        text = text,
+        name = name,
+        handle = handle,
+        isReply = isReply,
+        isBlueVerified = isBlueVerified,
+        isFollowing = isFollowing,
+        lang = lang,
+    )
+    return engine.match(tweet) ?: engine.matchNonFollowedBlue(tweet)
+}
+
 @Composable
 private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -722,9 +758,31 @@ private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) 
     var reply by rememberSaveable { mutableStateOf(true) }
     var blueVerified by rememberSaveable { mutableStateOf(false) }
     var following by rememberSaveable { mutableStateOf(false) }
+    var languageCode by rememberSaveable { mutableStateOf("") }
     var result by rememberSaveable { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     SuperDialog(show = show, title = resources.getString(R.string.test_rules), onDismissRequest = onDismiss) {
+        val languageCodes = remember(state.settings.blockedLanguages, state.settings.allowedLanguages) {
+            previewLanguageCodes(state.settings)
+        }
+        val selectedLanguageIndex = languageCodes.indexOf(languageCode).coerceAtLeast(0)
+        val effectiveLanguageCode = languageCodes[selectedLanguageIndex]
+        val languageItems = buildList {
+            add(DropdownItem(resources.getString(R.string.preview_language_auto)))
+            languageCodes.drop(1).forEach { code ->
+                val entry = LanguageCatalog.byCode(code)
+                if (entry != null) {
+                    add(
+                        DropdownItem(
+                            title = "${localizedLanguageName(resources, entry)} (${entry.code})",
+                            summary = entry.nativeName,
+                        ),
+                    )
+                } else {
+                    add(DropdownItem(title = code))
+                }
+            }
+        }
         Column(Modifier.imePadding().heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             TextField(value = text, onValueChange = { text = it.take(32_768); result = "" }, label = resources.getString(R.string.reply_or_tweet_text), minLines = 2, maxLines = 4)
             TextField(value = name, onValueChange = { name = it.take(512); result = "" }, label = resources.getString(R.string.display_name_optional), singleLine = true)
@@ -732,11 +790,29 @@ private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) 
             SuperSwitch(title = resources.getString(R.string.this_is_a_reply), checked = reply, onCheckedChange = { reply = it; result = "" })
             SuperSwitch(title = resources.getString(R.string.preview_blue_verified), checked = blueVerified, onCheckedChange = { blueVerified = it; result = "" })
             SuperSwitch(title = resources.getString(R.string.preview_following), checked = following, onCheckedChange = { following = it; result = "" })
+            OverlaySpinnerPreference(
+                title = resources.getString(R.string.preview_language),
+                items = languageItems,
+                selectedIndex = selectedLanguageIndex,
+                dialogButtonString = resources.getString(R.string.cancel),
+                onSelectedIndexChange = { index ->
+                    languageCode = languageCodes.getOrElse(index) { "" }
+                    result = ""
+                },
+            )
             if (result.isNotEmpty()) Text(result, fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
             TextButton(resources.getString(R.string.check_for_a_match), onClick = { scope.launch {
                 val hit = withContext(Dispatchers.Default) {
-                    val tweet = Tweet("preview", text, name, handle, reply, isBlueVerified = blueVerified, isFollowing = following)
-                    state.engine.match(tweet) ?: state.engine.matchNonFollowedBlue(tweet)
+                    evaluatePreviewTweet(
+                        engine = state.engine,
+                        text = text,
+                        name = name,
+                        handle = handle,
+                        isReply = reply,
+                        isBlueVerified = blueVerified,
+                        isFollowing = following,
+                        lang = effectiveLanguageCode,
+                    )
                 }
                 result = hit?.let {
                     resources.getString(
