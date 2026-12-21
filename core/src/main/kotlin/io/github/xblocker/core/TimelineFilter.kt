@@ -122,8 +122,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 if (items != null) {
                     val childConversation = insideConversation || isConversationModule(entryId, content)
                     val moduleTweets = scanEntries(items, childConversation)
-                    if (moduleTweets.isNotEmpty() &&
-                        (childConversation || moduleTweets.any { it.isReply })) {
+                    if (moduleTweets.isNotEmpty() && childConversation) {
                         conversationModules.add(moduleTweets)
                     }
                     continue
@@ -143,10 +142,13 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     if (tweet.hasRepostedTweet) {
                         val unwrapped = result.let(::unwrapTweet)
                         val inner = unwrapped?.let(::findRepostedTweet)?.let(::readTweet)
-                        if (inner != null && inner.id.isNotBlank()) tweetsById.putIfAbsent(inner.id, inner)
+                        if (inner != null) {
+                            allTweets.add(inner)
+                            if (inner.id.isNotBlank()) tweetsById.putIfAbsent(inner.id, inner)
+                        }
                     }
                 }
-                if (itemTweets.size > 1) {
+                if (itemTweets.size > 1 && (insideConversation || findConversationComponents(item) != null)) {
                     conversationModules.add(itemTweets)
                 }
             }
@@ -203,12 +205,16 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         for (module in conversationModules) {
             for (idx in 1 until module.size) {
                 val tweet = module[idx]
-                if (tweet.inReplyToStatusId.isBlank()) {
+                if (!tweet.hasRepostedTweet && tweet.inReplyToStatusId.isBlank() && !isKnownThreadRoot(tweet)) {
+                    val compatiblePredecessors = (0 until idx).map { module[it] }.filter { prev ->
+                        tweet.conversationId.isBlank() ||
+                            prev.conversationId.isBlank() ||
+                            prev.conversationId == tweet.conversationId
+                    }
                     if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
-                        for (prev in 0 until idx) exemptTweet(module[prev])
-                    } else if (tweet.id.isNotBlank()) {
-                        val list = positionalPredecessors.getOrPut(tweet.id) { ArrayList() }
-                        for (prev in 0 until idx) list.add(module[prev])
+                        compatiblePredecessors.forEach(::exemptTweet)
+                    } else if (tweet.id.isNotBlank() && compatiblePredecessors.isNotEmpty()) {
+                        positionalPredecessors.getOrPut(tweet.id) { ArrayList() }.addAll(compatiblePredecessors)
                     }
                 }
             }
@@ -222,6 +228,12 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             val convId = current.conversationId
             if (convId.isNotBlank() && convId != current.id && exempted.add(convId)) {
                 tweetsById[convId]?.let(::enqueue)
+            }
+            if (current.id.isNotBlank() && current.id in exempted) {
+                val origId = current.repostedTweetId
+                if (origId.isNotBlank() && exempted.add(origId)) {
+                    tweetsById[origId]?.let(::enqueue)
+                }
             }
             if (current.id.isNotBlank()) {
                 positionalPredecessors[current.id]?.forEach(::exemptTweet)
@@ -379,7 +391,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
     ): ContainerHit? {
         val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
         val rawTweet = result?.let(::readTweet)
-        val tweet = if (rawTweet != null && inferredReply && !rawTweet.isReply && !rawTweet.hasRepostedTweet) {
+        val tweet = if (rawTweet != null && inferredReply && !rawTweet.isReply && !rawTweet.hasRepostedTweet && !isKnownThreadRoot(rawTweet)) {
             rawTweet.copy(isReply = true)
         } else rawTweet
         if (tweet != null) {
@@ -412,6 +424,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         }
         return hit?.let { ContainerHit(it, tweet) }
     }
+
+    private fun isKnownThreadRoot(tweet: Tweet): Boolean =
+        tweet.conversationId.isNotBlank() && tweet.id.isNotBlank() && tweet.conversationId == tweet.id
 
     private fun isConversationModule(entryId: String, content: JSONObject): Boolean {
         if (entryId.contains("conversation", ignoreCase = true)) return true

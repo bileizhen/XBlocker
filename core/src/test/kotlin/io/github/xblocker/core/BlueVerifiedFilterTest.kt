@@ -227,6 +227,40 @@ class BlueVerifiedFilterTest {
         assertEquals(rtInput, outPreserveRt.json)
         val outNoPreserveRt = filter(FilterSettings(blockNonFollowedBlue = true, preserveFollowedBlueReplies = false, cloudEnabled = false)).filter(rtInput)
         assertEquals(listOf("repostedblue"), outNoPreserveRt.events.map { it.handle })
+
+        // Followed user's reply embedded inside an unfollowed user's repost still seeds parent exemption
+        val parentOfRtReply = tweetObj("370", webUser(handle = "parentofrtreply", blue = true, following = false))
+        val followedReplyInner = tweetObj("371", webUser(handle = "friendinner", blue = false, following = true), inReplyTo = "370")
+        val unfollowedRtOfFollowedReply = tweetObj("372", webUser(handle = "strangerrt", blue = false, following = false)).apply {
+            getJSONObject("legacy").put("retweeted_status_result", JSONObject().put("result", followedReplyInner))
+        }
+        val rtReplyInput = envelope(entry(parentOfRtReply), entry(unfollowedRtOfFollowedReply))
+        val outRtReply = filter().filter(rtReplyInput)
+        assertTrue(outRtReply.events.isEmpty(), outRtReply.events.toString())
+        assertEquals(rtReplyInput, outRtReply.json)
+
+        // Non-conversation items module and known thread roots (conversation_id_str == id) never trigger positional exemption
+        val unrelatedBlueRoot = tweetObj("380", webUser(handle = "unrelatedblueroot", blue = true, following = false)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "380")
+        }
+        val unrelatedReply = tweetObj("381", webUser(handle = "unrelatednormal", blue = false, following = false), inReplyTo = "999")
+        val followedSeparateRoot = tweetObj("382", webUser(handle = "friendroot", blue = false, following = true)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "382")
+        }
+        val nonConvModule = conversationModule("module-mixed-1", unrelatedBlueRoot, unrelatedReply, followedSeparateRoot)
+        val outNonConv = filter().filter(envelope(nonConvModule))
+        assertEquals(listOf("unrelatedblueroot"), outNonConv.events.map { it.handle })
+        assertFalse(outNonConv.json.contains("\"unrelatedblueroot\""))
+        assertTrue(outNonConv.json.contains("\"friendroot\""))
+
+        val blueRootInConv = tweetObj("390", webUser(handle = "bluerootinconv", blue = true, following = false)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "390")
+        }
+        val followedRootInConv = tweetObj("391", webUser(handle = "friendrootinconv", blue = false, following = true)).apply {
+            getJSONObject("legacy").put("conversation_id_str", "391")
+        }
+        val outKnownRoot = filter().filter(envelope(conversationModule("conversation-known-root", blueRootInConv, followedRootInConv)))
+        assertEquals(listOf("bluerootinconv"), outKnownRoot.events.map { it.handle })
     }
 
     @Test fun `preserves parent inside Android conversationComponents and when reply only sets conversation_id_str`() {
