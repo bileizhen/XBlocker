@@ -5,6 +5,16 @@ import io.github.xblocker.R
 
 /** Core labels and persisted errors remain stable across language changes. */
 object LocalizedText {
+    internal fun isLocalizedRuleDescriptor(category: String, rule: String): Boolean = when {
+        (category == "语言过滤" || category == "语言黑名单") && rule.startsWith("lang:") -> true
+        category == "名称字符" && rule in io.github.xblocker.core.NameSymbolDictionary.presetIds -> true
+        else -> false
+    }
+
+    /** Localizes only generated rule descriptors (language codes and name-character presets); literal keywords remain verbatim. */
+    fun resolveMatchedRule(context: Context, category: String, rule: String): String =
+        if (isLocalizedRuleDescriptor(category, rule)) resolve(context, rule) else rule
+
     fun resolve(context: Context, value: String): String {
         if (value.startsWith("同步失败，保留本地词库：")) {
             return context.getString(R.string.sync_failed, resolve(context, value.substringAfter("：")))

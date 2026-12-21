@@ -55,5 +55,10 @@ class LocalizationTest {
         assertEquals(encoded, ConfigCodec.encode(settings).toString())
         assertEquals("Sync failed; local rules kept: Invalid rules format",
             LocalizedText.resolve(localized("en"), "同步失败，保留本地词库：词库格式无效"))
+        assertEquals("lang:ja", LocalizedText.resolveMatchedRule(localized("en"), "自定义", "lang:ja"))
+        assertEquals("正文", LocalizedText.resolveMatchedRule(localized("en"), "自定义", "正文"))
+        assertEquals("Japanese (ja)", LocalizedText.resolveMatchedRule(localized("en"), "语言过滤", "lang:ja"))
+        assertEquals("All flag emojis", LocalizedText.resolveMatchedRule(localized("en"), "名称字符", "preset:any_flag"))
+        assertEquals("lang:ja", LocalizedText.resolveMatchedRule(localized("en"), "名称字符", "lang:ja"))
     }
 }

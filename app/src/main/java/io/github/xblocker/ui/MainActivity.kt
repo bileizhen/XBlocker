@@ -818,7 +818,7 @@ private fun PreviewDialog(show: Boolean, state: UiState, onDismiss: () -> Unit) 
                     resources.getString(
                         R.string.will_be_filtered_n,
                         io.github.xblocker.i18n.LocalizedText.resolve(context, it.reason),
-                        io.github.xblocker.i18n.LocalizedText.resolve(context, it.rule),
+                        io.github.xblocker.i18n.LocalizedText.resolveMatchedRule(context, it.category, it.rule),
                     )
                 } ?: resources.getString(R.string.will_be_kept_considering_the_main_switch)
             } }, modifier = Modifier.fillMaxWidth())

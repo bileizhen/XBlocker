@@ -199,7 +199,7 @@ private fun HistoryRecordCard(
                 modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         val displayRule = if (record.kind == HistoryFilter.Rules && record.rule.isNotBlank()) {
-            LocalizedText.resolve(context, record.rule)
+            LocalizedText.resolveMatchedRule(context, record.category, record.rule)
         } else ""
         if (displayRule.isNotBlank() && !expanded) {
             Text(displayRule, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2,

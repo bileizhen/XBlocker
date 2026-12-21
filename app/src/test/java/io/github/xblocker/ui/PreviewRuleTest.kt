@@ -2,8 +2,11 @@ package io.github.xblocker.ui
 
 import io.github.xblocker.core.FilterSettings
 import io.github.xblocker.core.LanguageCatalog
+import io.github.xblocker.core.NameSymbolDictionary
 import io.github.xblocker.core.RuleEngine
+import io.github.xblocker.i18n.LocalizedText
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -65,5 +68,21 @@ class PreviewRuleTest {
         assertTrue(codes.contains("eu"))
         assertTrue(codes.contains("gl"))
         assertEquals(codes.size, codes.distinct().size)
+    }
+
+    @Test
+    fun matchedRuleLocalizationOnlyAppliesToGeneratedDescriptors() {
+        assertTrue(LocalizedText.isLocalizedRuleDescriptor("语言过滤", "lang:ja"))
+        assertTrue(LocalizedText.isLocalizedRuleDescriptor("语言黑名单", "lang:en"))
+        assertTrue(LocalizedText.isLocalizedRuleDescriptor("名称字符", NameSymbolDictionary.PRESET_ANY_FLAG))
+
+        // Ordinary keyword / cloud / literal name-symbol rules must remain verbatim even when colliding with keys
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("自定义", "lang:ja"))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("常规屏蔽词", "lang:ja"))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("自定义", NameSymbolDictionary.PRESET_ANY_FLAG))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("自定义", "正文"))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("名称字符", "lang:ja"))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("名称字符", "正文"))
+        assertFalse(LocalizedText.isLocalizedRuleDescriptor("语言过滤", "ja"))
     }
 }
