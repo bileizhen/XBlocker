@@ -73,6 +73,14 @@ class NameSymbolFilterTest {
         // Standalone flags still match when actually standalone
         assertNotNull(engine(symbols = setOf("🏳️")).match(Tweet("6", "hi", name = "Surrender 🏳️", handle = "f")))
         assertNotNull(engine(symbols = setOf("🏴")).match(Tweet("7", "hi", name = "Flag 🏴", handle = "g")))
+        // Stray ZWJ or tag characters must not bypass textual dictionary / custom tokens or standalone emojis
+        assertNotNull(engine(symbols = setOf(".eth")).match(Tweet("8", "hi", name = "Alice.eth\u200D", handle = "h")))
+        assertNotNull(engine(symbols = setOf(".eth")).match(Tweet("9", "hi", name = "Alice.eth\u200D🌈", handle = "i")))
+        assertNotNull(engine(symbols = setOf("INFP")).match(Tweet("10", "hi", name = "\u200DINFP", handle = "j")))
+        assertNotNull(engine(symbols = setOf("INFP")).match(Tweet("11", "hi", name = "🏳️\u200DINFP", handle = "k")))
+        assertNotNull(engine(symbols = setOf("🏳️")).match(Tweet("12", "hi", name = "Alice 🏳️\u200D", handle = "l")))
+        assertNotNull(engine(symbols = setOf("🌈")).match(Tweet("13", "hi", name = "Alice\u200D🌈", handle = "m")))
+        assertNotNull(engine(symbols = setOf("🍉")).match(Tweet("14", "hi", name = "Alice 🍉\uDB40\uDC61", handle = "n")))
     }
 
     @Test fun `all six presets match target characters and spare normal multilingual names`() {

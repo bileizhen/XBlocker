@@ -515,21 +515,30 @@ object NameSymbolDictionary {
 
     /**
      * Boundary-safe literal search on already variation-selector-stripped, lowercased strings.
-     * Prevents partial matches inside ZWJ sequences, tag sequences, or Regional Indicator pairs.
+     * Prevents partial matches inside emoji ZWJ sequences, emoji tag sequences, or Regional Indicator pairs,
+     * without letting stray joiners or tag characters suppress textual or standalone symbol tokens.
      */
     fun containsSymbol(haystack: String, needle: String): Boolean {
         if (needle.isEmpty() || haystack.length < needle.length) return false
         val needleFirstCp = needle.codePointAt(0)
+        val needleLastCp = needle.codePointBefore(needle.length)
         val needleStartsWithRI = needleFirstCp in 0x1F1E6..0x1F1FF
+        val needleStartsWithEmoji = isEmojiBoundaryCodePoint(needleFirstCp)
+        val needleEndsWithEmoji = isEmojiBoundaryCodePoint(needleLastCp)
         var fromIndex = 0
         while (fromIndex <= haystack.length - needle.length) {
             val idx = haystack.indexOf(needle, fromIndex)
             if (idx < 0) return false
             val end = idx + needle.length
-            val precededByZwj = idx > 0 && haystack.codePointBefore(idx) == 0x200D
-            val followedByJoinerOrTag = if (end < haystack.length) {
+            val precededByEmojiZwj = needleStartsWithEmoji &&
+                idx > 1 &&
+                haystack.codePointBefore(idx) == 0x200D &&
+                isEmojiBoundaryCodePoint(haystack.codePointBefore(idx - 1))
+            val followedByEmojiJoinerOrTag = if (needleEndsWithEmoji && end < haystack.length) {
                 val nextCp = haystack.codePointAt(end)
-                nextCp == 0x200D || nextCp in 0xE0020..0xE007F
+                val afterNext = end + Character.charCount(nextCp)
+                (nextCp == 0x200D && afterNext < haystack.length && isEmojiBoundaryCodePoint(haystack.codePointAt(afterNext))) ||
+                    (needleLastCp == 0x1F3F4 && nextCp in 0xE0020..0xE007F)
             } else false
             val oddLeadingRI = if (needleStartsWithRI) {
                 var count = 0
@@ -543,11 +552,23 @@ object NameSymbolDictionary {
                 }
                 (count and 1) == 1
             } else false
-            if (!precededByZwj && !followedByJoinerOrTag && !oddLeadingRI) return true
+            if (!precededByEmojiZwj && !followedByEmojiJoinerOrTag && !oddLeadingRI) return true
             fromIndex = idx + 1
         }
         return false
     }
+
+    private fun isEmojiBoundaryCodePoint(cp: Int): Boolean =
+        cp in 0x1F000..0x1FAFF ||
+            cp in 0x2600..0x27BF ||
+            cp in 0x2300..0x23FF ||
+            cp in 0x2194..0x21AA ||
+            cp in 0x25AA..0x25FE ||
+            cp in 0x2934..0x2935 ||
+            cp in 0x2B05..0x2B55 ||
+            cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
+            cp == 0x3030 || cp == 0x303D || cp == 0x3297 || cp == 0x3299 ||
+            cp in 0xE0020..0xE007F
 
     fun matchesPreset(presetId: String, text: String): Boolean {
         if (text.isEmpty()) return false
