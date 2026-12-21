@@ -108,9 +108,14 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
     }
 
     private fun collectRepliedByFollowedIds(root: JSONObject): Set<String> {
-        val tweetsById = HashMap<String, Tweet>()
+        val tweetsById = HashMap<String, MutableList<Tweet>>()
         val allTweets = ArrayList<Tweet>()
         val conversationModules = ArrayList<List<Tweet>>()
+
+        fun indexTweet(tweet: Tweet) {
+            allTweets.add(tweet)
+            if (tweet.id.isNotBlank()) tweetsById.getOrPut(tweet.id) { ArrayList() }.add(tweet)
+        }
 
         fun scanEntries(entries: JSONArray, insideConversation: Boolean): List<Tweet> {
             val collected = ArrayList<Tweet>()
@@ -135,17 +140,13 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 for (container in containers) {
                     val result = (container.optJSONObject("tweetResult") ?: container.optJSONObject("tweet_results"))?.optJSONObject("result")
                     val tweet = result?.let(::readTweet) ?: continue
-                    allTweets.add(tweet)
+                    indexTweet(tweet)
                     collected.add(tweet)
                     itemTweets.add(tweet)
-                    if (tweet.id.isNotBlank()) tweetsById[tweet.id] = tweet
                     if (tweet.hasRepostedTweet) {
                         val unwrapped = result.let(::unwrapTweet)
                         val inner = unwrapped?.let(::findRepostedTweet)?.let(::readTweet)
-                        if (inner != null) {
-                            allTweets.add(inner)
-                            if (inner.id.isNotBlank()) tweetsById.putIfAbsent(inner.id, inner)
-                        }
+                        if (inner != null) indexTweet(inner)
                     }
                 }
                 if (itemTweets.size > 1 && (insideConversation || findConversationComponents(item) != null)) {
@@ -178,40 +179,54 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         walk(root, 0)
         val exempted = HashSet<String>()
         val queue = ArrayDeque<Tweet>()
-        val visitedIds = HashSet<String>()
         val visitedTweets = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Tweet, Boolean>())
+        val expandedIds = HashSet<String>()
+        val expandedPositionalIds = HashSet<String>()
 
         fun enqueue(tweet: Tweet) {
-            if (!visitedTweets.add(tweet)) return
-            if (tweet.id.isNotBlank() && !visitedIds.add(tweet.id)) return
-            queue.addLast(tweet)
+            if (visitedTweets.add(tweet)) queue.addLast(tweet)
+        }
+
+        fun enqueueId(id: String) {
+            if (id.isNotBlank() && expandedIds.add(id)) {
+                tweetsById[id]?.forEach(::enqueue)
+            }
         }
 
         fun exemptTweet(tweet: Tweet) {
-            if (tweet.id.isNotBlank()) exempted.add(tweet.id)
+            if (tweet.id.isNotBlank()) {
+                exempted.add(tweet.id)
+                enqueueId(tweet.id)
+            }
             if (tweet.repostedTweetId.isNotBlank()) {
                 exempted.add(tweet.repostedTweetId)
-                tweetsById[tweet.repostedTweetId]?.let(::enqueue)
+                enqueueId(tweet.repostedTweetId)
             }
             enqueue(tweet)
         }
 
+        fun isTrustedAuthor(tweet: Tweet): Boolean =
+            tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)
+
         for (tweet in allTweets) {
-            if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
+            if (isTrustedAuthor(tweet)) {
                 enqueue(tweet)
+                enqueueId(tweet.id)
             }
         }
         val positionalPredecessors = HashMap<String, MutableList<Tweet>>()
         for (module in conversationModules) {
             for (idx in 1 until module.size) {
                 val tweet = module[idx]
-                if (!tweet.hasRepostedTweet && tweet.inReplyToStatusId.isBlank() && !isKnownThreadRoot(tweet)) {
+                val copies = if (tweet.id.isNotBlank()) tweetsById[tweet.id].orEmpty() else listOf(tweet)
+                val hasExplicitParentOrRoot = copies.any { it.inReplyToStatusId.isNotBlank() || isKnownThreadRoot(it) }
+                if (!tweet.hasRepostedTweet && !hasExplicitParentOrRoot) {
                     val compatiblePredecessors = (0 until idx).map { module[it] }.filter { prev ->
                         tweet.conversationId.isBlank() ||
                             prev.conversationId.isBlank() ||
                             prev.conversationId == tweet.conversationId
                     }
-                    if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
+                    if (copies.any(::isTrustedAuthor)) {
                         compatiblePredecessors.forEach(::exemptTweet)
                     } else if (tweet.id.isNotBlank() && compatiblePredecessors.isNotEmpty()) {
                         positionalPredecessors.getOrPut(tweet.id) { ArrayList() }.addAll(compatiblePredecessors)
@@ -222,20 +237,23 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         while (queue.isNotEmpty()) {
             val current = queue.removeFirst()
             val parentId = current.inReplyToStatusId
-            if (parentId.isNotBlank() && exempted.add(parentId)) {
-                tweetsById[parentId]?.let(::enqueue)
+            if (parentId.isNotBlank()) {
+                exempted.add(parentId)
+                enqueueId(parentId)
             }
             val convId = current.conversationId
-            if (convId.isNotBlank() && convId != current.id && exempted.add(convId)) {
-                tweetsById[convId]?.let(::enqueue)
+            if (convId.isNotBlank() && convId != current.id) {
+                exempted.add(convId)
+                enqueueId(convId)
             }
             if (current.id.isNotBlank() && current.id in exempted) {
                 val origId = current.repostedTweetId
-                if (origId.isNotBlank() && exempted.add(origId)) {
-                    tweetsById[origId]?.let(::enqueue)
+                if (origId.isNotBlank()) {
+                    exempted.add(origId)
+                    enqueueId(origId)
                 }
             }
-            if (current.id.isNotBlank()) {
+            if (current.id.isNotBlank() && expandedPositionalIds.add(current.id)) {
                 positionalPredecessors[current.id]?.forEach(::exemptTweet)
             }
         }
@@ -305,9 +323,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     }
                 }
                 val originalCount = components.length()
-                val firstTweetComponentIndex = if (!precedingTweetForEntry) {
-                    (0 until components.length()).firstOrNull { idx -> componentHasTweet(components.optJSONObject(idx)) }
-                } else null
+                val tweetComponentIndices = (0 until components.length()).filter { idx -> componentHasTweet(components.optJSONObject(idx)) }
+                val firstTweetComponentIndex = tweetComponentIndices.firstOrNull()
+                val singleTweetComponent = tweetComponentIndices.size == 1
                 for (j in components.length() - 1 downTo 0) {
                     val component = components.optJSONObject(j) ?: continue
                     if (component.has("cursorType") || component.has("cursor_type")) continue
@@ -316,8 +334,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     val container = findTweetContainer(component, 0)
                     val compSspSlot = isSspSlot(component) || (compInner != null && isSspSlot(compInner))
                     val compContexts = listOfNotNull(container, compInner, component)
-                    val socialContexts = compContexts + listOf(item, content)
-                    val focalContexts = if (originalCount == 1) socialContexts else compContexts
+                    val ownsOuterEntryContext = j == firstTweetComponentIndex
+                    val socialContexts = if (ownsOuterEntryContext) compContexts + listOf(item, content) else compContexts
+                    val focalContexts = if (singleTweetComponent && ownsOuterEntryContext) compContexts + listOf(item, content) else compContexts
                     val inferredReply = precedingTweetForEntry ||
                         (firstTweetComponentIndex != null && j > firstTweetComponentIndex)
                     val hit = evaluateContainer(

@@ -261,6 +261,18 @@ class BlueVerifiedFilterTest {
         }
         val outKnownRoot = filter().filter(envelope(conversationModule("conversation-known-root", blueRootInConv, followedRootInConv)))
         assertEquals(listOf("bluerootinconv"), outKnownRoot.events.map { it.handle })
+
+        // Duplicate tweet copies merge ancestry metadata regardless of order (sparse direct copy before rich repost copy)
+        val dupBlueParent = tweetObj("395", webUser(handle = "dupblueparent", blue = true, following = false))
+        val dupFollowedSparse = tweetObj("396", webUser(handle = "dupfriend", blue = false, following = true))
+        val dupFollowedRich = tweetObj("396", webUser(handle = "dupfriend", blue = false, following = true), inReplyTo = "395")
+        val dupRt = tweetObj("397", webUser(handle = "duprt", blue = false, following = false)).apply {
+            getJSONObject("legacy").put("retweeted_status_result", JSONObject().put("result", dupFollowedRich))
+        }
+        val dupForward = envelope(entry(dupBlueParent), entry(dupFollowedSparse), entry(dupRt))
+        assertTrue(filter().filter(dupForward).events.isEmpty())
+        val dupReverse = envelope(entry(dupBlueParent), entry(dupRt), entry(dupFollowedSparse))
+        assertTrue(filter().filter(dupReverse).events.isEmpty())
     }
 
     @Test fun `preserves parent inside Android conversationComponents and when reply only sets conversation_id_str`() {
@@ -398,6 +410,51 @@ class BlueVerifiedFilterTest {
         assertFalse(outMulti.json.contains("\"801\""))
         assertFalse(outMulti.json.contains("\"802\""))
         assertFalse(outMulti.json.contains("\"803\""))
+
+        // Single focal tweet + cursor inside conversationComponents preserves enclosing FocalTweet context
+        val focalBlue = tweetObj("810", androidUser(handle = "focalwithcursor", blue = true, following = false), androidUserKey = true)
+        val focalWithCursor = JSONObject().put("entry_id", "conv-focal-cursor").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put("tweetDisplayType", "FocalTweet").put(
+                    "conversationComponents",
+                    JSONArray()
+                        .put(JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", focalBlue)))))
+                        .put(JSONObject().put("cursorType", "ShowMore")),
+                ),
+            ),
+        )
+        val outFocalCursor = filter().filter(envelope(focalWithCursor))
+        assertTrue(outFocalCursor.events.isEmpty(), outFocalCursor.events.toString())
+        assertTrue(outFocalCursor.json.contains("\"focalwithcursor\""))
+
+        // Outer Retweet socialContext applies only to the owning primary component, not later blue replies
+        val rtRootBlue = tweetObj("820", androidUser(handle = "rtrootblue", blue = true, following = false), androidUserKey = true)
+        val nonRtBlueReply = tweetObj("821", androidUser(handle = "nonrtbluereply", blue = true, following = false), inReplyTo = "820", androidUserKey = true)
+        val rtOuterConv = JSONObject().put("entry_id", "conv-rt-outer").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject()
+                    .put("socialContext", JSONObject().put("generalContext", JSONObject().put("contextType", "Retweet")))
+                    .put(
+                        "conversationComponents",
+                        JSONArray(
+                            listOf(rtRootBlue, nonRtBlueReply).map { t ->
+                                JSONObject().put(
+                                    "conversationTweetComponent",
+                                    JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))),
+                                )
+                            },
+                        ),
+                    ),
+            ),
+        )
+        val outRtOuter = filter().filter(envelope(rtOuterConv))
+        assertEquals(listOf("nonrtbluereply"), outRtOuter.events.map { it.handle })
+        assertTrue(outRtOuter.json.contains("\"rtrootblue\""))
+        assertFalse(outRtOuter.json.contains("\"nonrtbluereply\""))
     }
 
     @Test fun `quote tweet by followed user of non-followed blue is preserved`() {
