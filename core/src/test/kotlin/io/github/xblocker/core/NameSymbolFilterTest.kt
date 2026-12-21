@@ -81,6 +81,17 @@ class NameSymbolFilterTest {
         assertNotNull(engine(symbols = setOf("🏳️")).match(Tweet("12", "hi", name = "Alice 🏳️\u200D", handle = "l")))
         assertNotNull(engine(symbols = setOf("🌈")).match(Tweet("13", "hi", name = "Alice\u200D🌈", handle = "m")))
         assertNotNull(engine(symbols = setOf("🍉")).match(Tweet("14", "hi", name = "Alice 🍉\uDB40\uDC61", handle = "n")))
+        // Non-emoji symbols and non-ZWJ emoji pairs cannot be bypassed by inserting U+200D between them
+        assertNotNull(engine(symbols = setOf("★")).match(Tweet("15", "hi", name = "Alice ★\u200D★", handle = "o")))
+        assertNotNull(engine(symbols = setOf("🍉")).match(Tweet("16", "hi", name = "Alice 🍉\u200D🍉", handle = "p")))
+        assertNotNull(engine(symbols = setOf("🌈")).match(Tweet("17", "hi", name = "Alice 🌈\u200D🌈", handle = "q")))
+        // Unterminated tag characters after black flag do not suppress a standalone black-flag rule
+        assertNotNull(engine(symbols = setOf("🏴")).match(Tweet("18", "hi", name = "Alice 🏴\uDB40\uDC61", handle = "r")))
+        // Genuine emoji ZWJ and tag sequences remain protected against partial component matches
+        assertNull(engine(symbols = setOf("☠️")).match(Tweet("19", "hi", name = "Bob 🏴‍☠️", handle = "s")))
+        assertNull(engine(symbols = setOf("⚧️")).match(Tweet("20", "hi", name = "Carol 🏳️‍⚧️", handle = "t")))
+        assertNull(engine(symbols = setOf("♀️")).match(Tweet("21", "hi", name = "Runner 🏃‍♀️", handle = "u")))
+        assertNull(engine(symbols = setOf("🏴")).match(Tweet("22", "hi", name = "Fan 🏴󠁧󠁢󠁥󠁮󠁧󠁿", handle = "v")))
     }
 
     @Test fun `all six presets match target characters and spare normal multilingual names`() {

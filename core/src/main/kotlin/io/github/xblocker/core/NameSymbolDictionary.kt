@@ -523,22 +523,20 @@ object NameSymbolDictionary {
         val needleFirstCp = needle.codePointAt(0)
         val needleLastCp = needle.codePointBefore(needle.length)
         val needleStartsWithRI = needleFirstCp in 0x1F1E6..0x1F1FF
-        val needleStartsWithEmoji = isEmojiBoundaryCodePoint(needleFirstCp)
-        val needleEndsWithEmoji = isEmojiBoundaryCodePoint(needleLastCp)
         var fromIndex = 0
         while (fromIndex <= haystack.length - needle.length) {
             val idx = haystack.indexOf(needle, fromIndex)
             if (idx < 0) return false
             val end = idx + needle.length
-            val precededByEmojiZwj = needleStartsWithEmoji &&
-                idx > 1 &&
+            val precededByEmojiZwj = idx > 1 &&
                 haystack.codePointBefore(idx) == 0x200D &&
-                isEmojiBoundaryCodePoint(haystack.codePointBefore(idx - 1))
-            val followedByEmojiJoinerOrTag = if (needleEndsWithEmoji && end < haystack.length) {
+                isRecognizedZwjJoin(haystack.codePointBefore(idx - 1), needleFirstCp)
+            val followedByEmojiJoinerOrTag = if (end < haystack.length) {
                 val nextCp = haystack.codePointAt(end)
                 val afterNext = end + Character.charCount(nextCp)
-                (nextCp == 0x200D && afterNext < haystack.length && isEmojiBoundaryCodePoint(haystack.codePointAt(afterNext))) ||
-                    (needleLastCp == 0x1F3F4 && nextCp in 0xE0020..0xE007F)
+                (nextCp == 0x200D && afterNext < haystack.length &&
+                    isRecognizedZwjJoin(needleLastCp, haystack.codePointAt(afterNext))) ||
+                    (needleLastCp == 0x1F3F4 && hasEmojiTagSequenceTail(haystack, end))
             } else false
             val oddLeadingRI = if (needleStartsWithRI) {
                 var count = 0
@@ -558,17 +556,71 @@ object NameSymbolDictionary {
         return false
     }
 
-    private fun isEmojiBoundaryCodePoint(cp: Int): Boolean =
-        cp in 0x1F000..0x1FAFF ||
-            cp in 0x2600..0x27BF ||
-            cp in 0x2300..0x23FF ||
-            cp in 0x2194..0x21AA ||
-            cp in 0x25AA..0x25FE ||
-            cp in 0x2934..0x2935 ||
-            cp in 0x2B05..0x2B55 ||
-            cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
-            cp == 0x3030 || cp == 0x303D || cp == 0x3297 || cp == 0x3299 ||
-            cp in 0xE0020..0xE007F
+    private fun isRecognizedZwjJoin(leftCp: Int, rightCp: Int): Boolean = when (leftCp) {
+        0x1F3F3 -> rightCp == 0x1F308 || rightCp == 0x26A7 // 🏳️‍🌈, 🏳️‍⚧️
+        0x1F3F4 -> rightCp == 0x2620 // 🏴‍☠️
+        0x2764 -> rightCp == 0x1F525 || rightCp == 0x1FA79 || rightCp == 0x1F48B || isZwjPersonOrSkinTone(rightCp)
+        0x1F48B, 0x1F91D -> isZwjPersonOrSkinTone(rightCp)
+        0x1F441 -> rightCp == 0x1F5E8 // 👁️‍🗨️
+        0x1F43B -> rightCp == 0x2744 // 🐻‍❄️
+        0x1F408 -> rightCp == 0x2B1B // 🐈‍⬛
+        0x1F415 -> rightCp == 0x1F9BA // 🐕‍🦺
+        0x1F426 -> rightCp == 0x2B1B || rightCp == 0x1F525 // 🐦‍⬛, 🐦‍🔥
+        0x1F62E -> rightCp == 0x1F4A8 // 😮‍💨
+        0x1F635 -> rightCp == 0x1F4AB // 😵‍💫
+        0x1F636 -> rightCp == 0x1F32B // 😶‍🌫️
+        0x1F642 -> rightCp == 0x2194 || rightCp == 0x2195 // 🙂‍↔️, 🙂‍↕️
+        0x1F34B -> rightCp == 0x1F7E9 // 🍋‍🟩
+        0x1F344 -> rightCp == 0x1F7EB // 🍄‍🟫
+        0x26D3 -> rightCp == 0x1F4A5 // ⛓️‍💥
+        0x2640, 0x2642, 0x1F9AF, 0x1F9BC, 0x1F9BD -> rightCp == 0x27A1
+        else -> isZwjPersonOrSkinTone(leftCp) && isZwjPersonRight(rightCp)
+    }
+
+    private fun hasEmojiTagSequenceTail(text: String, start: Int): Boolean {
+        var pos = start
+        var hasTag = false
+        while (pos < text.length) {
+            val cp = text.codePointAt(pos)
+            if (cp in 0xE0020..0xE007E) {
+                hasTag = true
+                pos += Character.charCount(cp)
+            } else {
+                return hasTag && cp == 0xE007F
+            }
+        }
+        return false
+    }
+
+    private fun isZwjPersonOrSkinTone(cp: Int): Boolean =
+        cp in 0x1F3FB..0x1F3FF ||
+            cp in 0x1F466..0x1F471 ||
+            cp == 0x1F473 || cp == 0x1F476 || cp == 0x1F477 ||
+            cp == 0x1F481 || cp == 0x1F482 || cp == 0x1F486 || cp == 0x1F487 ||
+            cp in 0x1F574..0x1F575 ||
+            cp in 0x1F645..0x1F64E ||
+            cp == 0x1F6A3 ||
+            cp in 0x1F6B4..0x1F6B6 ||
+            cp == 0x1F926 || cp == 0x1F935 ||
+            cp in 0x1F937..0x1F93E ||
+            cp in 0x1F9B8..0x1F9B9 ||
+            cp in 0x1F9CD..0x1F9CF ||
+            cp in 0x1F9D1..0x1F9DF ||
+            cp in 0x1F3C3..0x1F3C4 ||
+            cp in 0x1F3CA..0x1F3CC ||
+            cp == 0x26F9
+
+    private fun isZwjPersonRight(cp: Int): Boolean =
+        cp == 0x2640 || cp == 0x2642 || cp == 0x27A1 ||
+            cp == 0x2764 || cp == 0x1F48B || cp == 0x1F91D ||
+            cp in 0x1F9B0..0x1F9B3 ||
+            cp == 0x2695 || cp == 0x2696 || cp == 0x2708 ||
+            cp == 0x1F33E || cp == 0x1F373 || cp == 0x1F37C || cp == 0x1F384 ||
+            cp == 0x1F393 || cp == 0x1F3A4 || cp == 0x1F3A8 || cp == 0x1F3EB ||
+            cp == 0x1F3ED || cp == 0x1F4BB || cp == 0x1F4BC || cp == 0x1F527 ||
+            cp == 0x1F52C || cp == 0x1F680 || cp == 0x1F692 ||
+            cp == 0x1F9AF || cp == 0x1F9BC || cp == 0x1F9BD ||
+            cp in 0x1F466..0x1F469 || cp == 0x1F476 || cp in 0x1F9D1..0x1F9D2
 
     fun matchesPreset(presetId: String, text: String): Boolean {
         if (text.isEmpty()) return false
