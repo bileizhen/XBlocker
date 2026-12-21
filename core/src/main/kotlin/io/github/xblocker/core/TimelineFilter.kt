@@ -134,8 +134,18 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 }
                 val item = content.optJSONObject("itemContent") ?: content
                 if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
-                val containers = ArrayList<JSONObject>()
-                collectTweetContainers(item, 0, containers)
+                val components = findConversationComponents(item)
+                val containers = if (components != null) {
+                    buildList {
+                        for (j in 0 until components.length()) {
+                            val component = components.optJSONObject(j) ?: continue
+                            if (component.has("cursorType") || component.has("cursor_type")) continue
+                            findTweetContainer(component, 0)?.let(::add)
+                        }
+                    }
+                } else {
+                    listOfNotNull(findTweetContainer(item, 0))
+                }
                 val itemTweets = ArrayList<Tweet>()
                 for (container in containers) {
                     val result = (container.optJSONObject("tweetResult") ?: container.optJSONObject("tweet_results"))?.optJSONObject("result")
@@ -149,7 +159,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                         if (inner != null) indexTweet(inner)
                     }
                 }
-                if (itemTweets.size > 1 && (insideConversation || findConversationComponents(item) != null)) {
+                if (itemTweets.size > 1 && (insideConversation || components != null)) {
                     conversationModules.add(itemTweets)
                 }
             }
@@ -305,7 +315,11 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 if (entryPromoted) {
                     stats.promoted.incrementAndGet()
                     if (engine.settings.blockPromoted) {
-                        val firstContainer = findTweetContainer(item, 0)
+                        val firstContainer = (0 until components.length()).firstNotNullOfOrNull { idx ->
+                            val comp = components.optJSONObject(idx)
+                            if (comp == null || comp.has("cursorType") || comp.has("cursor_type")) null
+                            else findTweetContainer(comp, 0)
+                        }
                         val firstResult = firstContainer?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
                         val firstTweet = firstResult?.let(::readTweet)
                         val match = if (entrySspSlot) Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
@@ -567,25 +581,6 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             is JSONArray -> for (i in 0 until minOf(node.length(), 40)) findTweetContainer(node.opt(i), depth + 1)?.let { return it }
         }
         return null
-    }
-
-    private fun collectTweetContainers(node: Any?, depth: Int, out: MutableList<JSONObject>) {
-        if (depth > 5) return
-        when (node) {
-            is JSONObject -> {
-                if (node.optJSONObject("tweetResult") != null || node.optJSONObject("tweet_results") != null) {
-                    out.add(node)
-                    return
-                }
-                for (key in node.keys().asSequence().toList()) {
-                    if (key in EMBEDDED_TWEET_KEYS) continue
-                    collectTweetContainers(node.opt(key), depth + 1, out)
-                }
-            }
-            is JSONArray -> for (i in 0 until node.length()) {
-                collectTweetContainers(node.opt(i), depth + 1, out)
-            }
-        }
     }
 
     private fun hasSocialContextRetweet(vararg contexts: JSONObject): Boolean {

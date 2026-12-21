@@ -320,6 +320,34 @@ class BlueVerifiedFilterTest {
         assertTrue(outComp.json.contains("\"rest_id\":\"511\""))
         assertFalse(outComp.json.contains("\"rest_id\":\"510\""))
 
+        // Deeply nested itemContent.content.content.conversationComponents also feeds exemption pre-scan
+        val deepParent = tweetObj("520", androidUser(handle = "deepparent", blue = true, following = false), androidUserKey = true)
+        val deepFollowedReply = tweetObj("521", androidUser(handle = "deepfriend", blue = false, following = true), inReplyTo = "520", androidUserKey = true)
+        val deepCompItem = JSONObject().put("entry_id", "conv-comp-deep").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put(
+                    "content",
+                    JSONObject().put(
+                        "content",
+                        JSONObject().put(
+                            "conversationComponents",
+                            JSONArray(
+                                listOf(deepParent, deepFollowedReply).map { t ->
+                                    JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))))
+                                },
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val outDeep = filter().filter(envelope(deepCompItem))
+        assertTrue(outDeep.events.isEmpty(), outDeep.events.toString())
+        assertTrue(outDeep.json.contains("\"deepparent\""))
+        assertTrue(outDeep.json.contains("\"deepfriend\""))
+
         // Flat entries where followed reply only carries conversation_id_str pointing to root (no in_reply_to_status_id_str)
         val convRoot = tweetObj("600", webUser(handle = "convroot", blue = true, following = false))
         val followedConvReply = tweetObj("601", webUser(handle = "convfriend", blue = false, following = true)).apply {
