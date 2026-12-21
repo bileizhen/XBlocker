@@ -82,7 +82,17 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                                 if ((0 until value.length()).any { i -> value.optJSONObject(i)?.let { it.has("entryId") || it.has("entry_id") } == true }) {
                                     recognized = true
                                 }
-                                filterEntries(value, events, !profile || !engine.settings.preserveProfileReposts, !profile, repliedByFollowedIds)
+                                val moduleEntryId = node.optString("moduleEntryId").ifBlank { node.optString("module_entry_id") }
+                                val moduleIsConversation = key == "moduleItems" && moduleEntryId.contains("conversation", ignoreCase = true)
+                                filterEntries(
+                                    value,
+                                    events,
+                                    !profile || !engine.settings.preserveProfileReposts,
+                                    !profile,
+                                    repliedByFollowedIds,
+                                    insideConversation = moduleIsConversation,
+                                    hasPrecedingTweetInConversation = moduleIsConversation,
+                                )
                             } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
                                 visit(value, depth + 1, profile)
                             }
@@ -110,9 +120,10 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 val content = entry.optJSONObject("content") ?: entry.optJSONObject("item") ?: entry
                 val items = content.optJSONArray("items")
                 if (items != null) {
-                    val moduleTweets = scanEntries(items, insideConversation || entryId.contains("conversation", ignoreCase = true))
+                    val childConversation = insideConversation || isConversationModule(entryId, content)
+                    val moduleTweets = scanEntries(items, childConversation)
                     if (moduleTweets.isNotEmpty() &&
-                        (entryId.contains("conversation", ignoreCase = true) || moduleTweets.any { it.isReply })) {
+                        (childConversation || moduleTweets.any { it.isReply })) {
                         conversationModules.add(moduleTweets)
                     }
                     continue
@@ -144,7 +155,10 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     for (key in node.keys().asSequence().toList()) {
                         val value = node.opt(key)
                         if (value is JSONArray && key in setOf("entries", "moduleItems")) {
-                            scanEntries(value, false)
+                            val moduleEntryId = node.optString("moduleEntryId").ifBlank { node.optString("module_entry_id") }
+                            val moduleIsConversation = key == "moduleItems" && moduleEntryId.contains("conversation", ignoreCase = true)
+                            val scanned = scanEntries(value, moduleIsConversation)
+                            if (moduleIsConversation && scanned.size > 1) conversationModules.add(scanned)
                         } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
                             walk(value, depth + 1)
                         }
@@ -200,21 +214,37 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         allowReposts: Boolean,
         allowBlueFilter: Boolean,
         repliedByFollowedIds: Set<String>,
+        insideConversation: Boolean = false,
+        hasPrecedingTweetInConversation: Boolean = false,
     ) {
+        val firstTweetEntryIndex = if (insideConversation && !hasPrecedingTweetInConversation) {
+            (0 until entries.length()).firstOrNull { idx -> entryHasTweet(entries.optJSONObject(idx)) }
+        } else null
         for (i in entries.length() - 1 downTo 0) {
             val entry = entries.optJSONObject(i) ?: continue
             stats.entriesInspected.incrementAndGet()
+            val entryId = entry.optString("entryId").ifBlank { entry.optString("entry_id") }
             val content = entry.optJSONObject("content") ?: entry.optJSONObject("item") ?: entry
+            val precedingTweetForEntry = insideConversation &&
+                (hasPrecedingTweetInConversation || (firstTweetEntryIndex != null && i > firstTweetEntryIndex))
             val items = content.optJSONArray("items")
             if (items != null) {
                 val originalCount = items.length()
-                filterEntries(items, events, allowReposts, allowBlueFilter, repliedByFollowedIds)
+                val childConversation = insideConversation || isConversationModule(entryId, content)
+                filterEntries(
+                    items,
+                    events,
+                    allowReposts,
+                    allowBlueFilter,
+                    repliedByFollowedIds,
+                    insideConversation = childConversation,
+                    hasPrecedingTweetInConversation = precedingTweetForEntry,
+                )
                 if (originalCount > 0 && items.length() == 0) entries.remove(i)
                 continue
             }
             val item = content.optJSONObject("itemContent") ?: content
             // Cursors and non-tweet recommendations must remain intact.
-            val entryId = entry.optString("entryId").ifBlank { entry.optString("entry_id") }
             if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
             val components = findConversationComponents(item)
             if (components != null) {
@@ -241,6 +271,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     }
                 }
                 val originalCount = components.length()
+                val firstTweetComponentIndex = if (!precedingTweetForEntry) {
+                    (0 until components.length()).firstOrNull { idx -> componentHasTweet(components.optJSONObject(idx)) }
+                } else null
                 for (j in components.length() - 1 downTo 0) {
                     val component = components.optJSONObject(j) ?: continue
                     if (component.has("cursorType") || component.has("cursor_type")) continue
@@ -251,6 +284,8 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     val compContexts = listOfNotNull(container, compInner, component)
                     val socialContexts = compContexts + listOf(item, content)
                     val focalContexts = if (originalCount == 1) socialContexts else compContexts
+                    val inferredReply = precedingTweetForEntry ||
+                        (firstTweetComponentIndex != null && j > firstTweetComponentIndex)
                     val hit = evaluateContainer(
                         container = container,
                         sspSlot = compSspSlot,
@@ -260,6 +295,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                         allowReposts = allowReposts,
                         allowBlueFilter = allowBlueFilter,
                         repliedByFollowedIds = repliedByFollowedIds,
+                        inferredReply = inferredReply,
                     )
                     if (hit != null) {
                         if (hit.match.category == "蓝色认证") stats.blueVerified.incrementAndGet()
@@ -289,6 +325,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 allowReposts = allowReposts,
                 allowBlueFilter = allowBlueFilter,
                 repliedByFollowedIds = repliedByFollowedIds,
+                inferredReply = precedingTweetForEntry,
             )
             if (hit != null) {
                 if (hit.match.category == "蓝色认证") stats.blueVerified.incrementAndGet()
@@ -316,9 +353,13 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         allowReposts: Boolean,
         allowBlueFilter: Boolean,
         repliedByFollowedIds: Set<String>,
+        inferredReply: Boolean = false,
     ): ContainerHit? {
         val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
-        val tweet = result?.let(::readTweet)
+        val rawTweet = result?.let(::readTweet)
+        val tweet = if (rawTweet != null && inferredReply && !rawTweet.isReply && !rawTweet.hasRepostedTweet) {
+            rawTweet.copy(isReply = true)
+        } else rawTweet
         if (tweet != null) {
             stats.tweets.incrementAndGet()
             if (tweet.text.isNotBlank()) stats.texts.incrementAndGet()
@@ -345,6 +386,41 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                 } else null
         }
         return hit?.let { ContainerHit(it, tweet) }
+    }
+
+    private fun isConversationModule(entryId: String, content: JSONObject): Boolean {
+        if (entryId.contains("conversation", ignoreCase = true)) return true
+        val displayType = content.optString("displayType").ifBlank { content.optString("display_type") }
+        if (displayType.contains("conversation", ignoreCase = true)) return true
+        return content.optString("__typename").contains("conversation", ignoreCase = true)
+    }
+
+    private fun containerHasTweet(container: JSONObject?): Boolean {
+        val result = container?.let { it.optJSONObject("tweetResult") ?: it.optJSONObject("tweet_results") }?.optJSONObject("result")
+        return result?.let(::unwrapTweet) != null
+    }
+
+    private fun componentHasTweet(component: JSONObject?): Boolean {
+        if (component == null || component.has("cursorType") || component.has("cursor_type")) return false
+        return containerHasTweet(findTweetContainer(component, 0))
+    }
+
+    private fun entryHasTweet(entry: JSONObject?): Boolean {
+        if (entry == null) return false
+        val entryId = entry.optString("entryId").ifBlank { entry.optString("entry_id") }
+        if (entryId.startsWith("cursor-")) return false
+        val content = entry.optJSONObject("content") ?: entry.optJSONObject("item") ?: entry
+        val items = content.optJSONArray("items")
+        if (items != null) {
+            return (0 until items.length()).any { idx -> entryHasTweet(items.optJSONObject(idx)) }
+        }
+        val item = content.optJSONObject("itemContent") ?: content
+        if (item.has("cursorType") || item.has("cursor_type")) return false
+        val components = findConversationComponents(item)
+        if (components != null) {
+            return (0 until components.length()).any { idx -> componentHasTweet(components.optJSONObject(idx)) }
+        }
+        return containerHasTweet(findTweetContainer(item, 0))
     }
 
     private fun findConversationComponents(node: JSONObject, depth: Int = 0): JSONArray? {

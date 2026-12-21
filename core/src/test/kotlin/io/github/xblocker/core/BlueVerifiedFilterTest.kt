@@ -369,6 +369,68 @@ class BlueVerifiedFilterTest {
         assertFalse(blockAll.json.contains("\"tweet-2\""))
     }
 
+    @Test fun `blockNonFollowedBlueReplies false preserves metadata-free replies in conversation modules and conversationComponents`() {
+        val keepRepliesFilter = filter(FilterSettings(blockNonFollowedBlue = true, blockNonFollowedBlueReplies = false, cloudEnabled = false))
+        val blockRepliesFilter = filter(FilterSettings(blockNonFollowedBlue = true, blockNonFollowedBlueReplies = true, cloudEnabled = false))
+
+        // Conversation module without in_reply_to_status_id_str / conversation_id_str
+        val modRoot = tweetObj("900", webUser(handle = "modroot", blue = false, following = false))
+        val modBlueChild = tweetObj("901", webUser(handle = "modbluechild", blue = true, following = false))
+        val modBlueRoot = tweetObj("902", webUser(handle = "modblueroot", blue = true, following = false))
+        val modBlueSecondChild = tweetObj("903", webUser(handle = "modbluechild2", blue = true, following = false))
+        val modInput = envelope(
+            conversationModule("conversation-nometa-1", modRoot, modBlueChild),
+            conversationModule("conversation-nometa-2", modBlueRoot, modBlueSecondChild),
+        )
+        val outKeepMod = keepRepliesFilter.filter(modInput)
+        assertEquals(listOf("modblueroot"), outKeepMod.events.map { it.handle })
+        assertTrue(outKeepMod.json.contains("\"modroot\""))
+        assertTrue(outKeepMod.json.contains("\"modbluechild\""))
+        assertFalse(outKeepMod.json.contains("\"modblueroot\""))
+        assertTrue(outKeepMod.json.contains("\"modbluechild2\""))
+
+        val outBlockMod = blockRepliesFilter.filter(modInput)
+        assertEquals(setOf("modbluechild", "modblueroot", "modbluechild2"), outBlockMod.events.map { it.handle }.toSet())
+
+        // Android conversationComponents without reply/conversation IDs
+        fun compEntry(entryId: String, vararg tweets: JSONObject): JSONObject =
+            JSONObject().put("entry_id", entryId).put(
+                "content",
+                JSONObject().put(
+                    "itemContent",
+                    JSONObject().put(
+                        "conversationComponents",
+                        JSONArray(
+                            tweets.map { t ->
+                                JSONObject().put(
+                                    "conversationTweetComponent",
+                                    JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))),
+                                )
+                            },
+                        ),
+                    ),
+                ),
+            )
+
+        val compRoot = tweetObj("910", androidUser(handle = "comproot", blue = false, following = false), androidUserKey = true)
+        val compBlueChild = tweetObj("911", androidUser(handle = "compbluechild", blue = true, following = false), androidUserKey = true)
+        val compBlueRoot = tweetObj("912", androidUser(handle = "compblueroot", blue = true, following = false), androidUserKey = true)
+        val compBlueSecondChild = tweetObj("913", androidUser(handle = "compbluechild2", blue = true, following = false), androidUserKey = true)
+        val compInput = envelope(
+            compEntry("conv-comp-nometa-1", compRoot, compBlueChild),
+            compEntry("conv-comp-nometa-2", compBlueRoot, compBlueSecondChild),
+        )
+        val outKeepComp = keepRepliesFilter.filter(compInput)
+        assertEquals(listOf("compblueroot"), outKeepComp.events.map { it.handle })
+        assertTrue(outKeepComp.json.contains("\"comproot\""))
+        assertTrue(outKeepComp.json.contains("\"compbluechild\""))
+        assertFalse(outKeepComp.json.contains("\"compblueroot\""))
+        assertTrue(outKeepComp.json.contains("\"compbluechild2\""))
+
+        val outBlockComp = blockRepliesFilter.filter(compInput)
+        assertEquals(setOf("compbluechild", "compblueroot", "compbluechild2"), outBlockComp.events.map { it.handle }.toSet())
+    }
+
     @Test fun `preserveFollowedBlueReplies controls followed-reply exemption without affecting followed reposts`() {
         val blueParent = tweetObj("100", webUser(handle = "blueparent", blue = true, following = false))
         val followedReply = tweetObj("101", webUser(handle = "myfriend", blue = false, following = true), inReplyTo = "100")
