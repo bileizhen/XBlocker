@@ -273,6 +273,40 @@ class BlueVerifiedFilterTest {
         assertTrue(filter().filter(dupForward).events.isEmpty())
         val dupReverse = envelope(entry(dupBlueParent), entry(dupRt), entry(dupFollowedSparse))
         assertTrue(filter().filter(dupReverse).events.isEmpty())
+
+        // Initial conversation module + separate moduleItems addition targeting the same moduleEntryId combine for positional exemption
+        val splitParent = tweetObj("398", webUser(handle = "splitblueparent", blue = true, following = false))
+        val splitFollowedNoMeta = tweetObj("399", webUser(handle = "splitfriend", blue = false, following = true))
+        val splitEnvelope = JSONObject().put(
+            "data",
+            JSONObject().put(
+                "home",
+                JSONObject().put(
+                    "timeline",
+                    JSONObject().put(
+                        "instructions",
+                        JSONArray()
+                            .put(JSONObject().put("entries", JSONArray().put(conversationModule("conversationthread-split", splitParent))))
+                            .put(
+                                JSONObject()
+                                    .put("moduleEntryId", "conversationthread-split")
+                                    .put(
+                                        "moduleItems",
+                                        JSONArray().put(
+                                            JSONObject()
+                                                .put("entryId", "tweet-399")
+                                                .put("item", JSONObject().put("itemContent", JSONObject().put("tweet_results", JSONObject().put("result", splitFollowedNoMeta)))),
+                                        ),
+                                    ),
+                            ),
+                    ),
+                ),
+            ),
+        ).toString()
+        val outSplit = filter().filter(splitEnvelope)
+        assertTrue(outSplit.events.isEmpty(), outSplit.events.toString())
+        assertTrue(outSplit.json.contains("\"splitblueparent\""))
+        assertTrue(outSplit.json.contains("\"splitfriend\""))
     }
 
     @Test fun `preserves parent inside Android conversationComponents and when reply only sets conversation_id_str`() {
@@ -483,6 +517,52 @@ class BlueVerifiedFilterTest {
         assertEquals(listOf("nonrtbluereply"), outRtOuter.events.map { it.handle })
         assertTrue(outRtOuter.json.contains("\"rtrootblue\""))
         assertFalse(outRtOuter.json.contains("\"nonrtbluereply\""))
+
+        // Wrapper-level Retweet socialContext and FocalTweet on itemContent.content are inherited by the owning component
+        val nestedRtBlue = tweetObj("830", androidUser(handle = "nestedrtblue", blue = true, following = false), androidUserKey = true)
+        val nestedRtReply = tweetObj("831", androidUser(handle = "nestedrtreply", blue = true, following = false), inReplyTo = "830", androidUserKey = true)
+        val nestedRtEntry = JSONObject().put("entry_id", "conv-nested-rt").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put(
+                    "content",
+                    JSONObject()
+                        .put("socialContext", JSONObject().put("generalContext", JSONObject().put("contextType", "Retweet")))
+                        .put(
+                            "conversationComponents",
+                            JSONArray(
+                                listOf(nestedRtBlue, nestedRtReply).map { t ->
+                                    JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", t))))
+                                },
+                            ),
+                        ),
+                ),
+            ),
+        )
+        val nestedFocalBlue = tweetObj("832", androidUser(handle = "nestedfocalblue", blue = true, following = false), androidUserKey = true)
+        val nestedFocalEntry = JSONObject().put("entry_id", "conv-nested-focal").put(
+            "content",
+            JSONObject().put(
+                "itemContent",
+                JSONObject().put(
+                    "content",
+                    JSONObject()
+                        .put("tweetDisplayType", "FocalTweet")
+                        .put(
+                            "conversationComponents",
+                            JSONArray()
+                                .put(JSONObject().put("conversationTweetComponent", JSONObject().put("tweet", JSONObject().put("tweetResult", JSONObject().put("result", nestedFocalBlue)))))
+                                .put(JSONObject().put("cursorType", "ShowMore")),
+                        ),
+                ),
+            ),
+        )
+        val outNestedCtx = filter().filter(envelope(nestedRtEntry, nestedFocalEntry))
+        assertEquals(listOf("nestedrtreply"), outNestedCtx.events.map { it.handle })
+        assertTrue(outNestedCtx.json.contains("\"nestedrtblue\""))
+        assertFalse(outNestedCtx.json.contains("\"nestedrtreply\""))
+        assertTrue(outNestedCtx.json.contains("\"nestedfocalblue\""))
     }
 
     @Test fun `quote tweet by followed user of non-followed blue is preserved`() {

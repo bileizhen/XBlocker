@@ -67,6 +67,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             val repliedByFollowedIds = if (engine.settings.blockNonFollowedBlue && engine.settings.preserveFollowedBlueReplies) {
                 collectRepliedByFollowedIds(root)
             } else emptySet()
+            val seenConversationModuleIds = HashSet<String>()
             fun visit(node: Any?, depth: Int, inProfile: Boolean) {
                 if (depth > 40) return
                 when (node) {
@@ -83,7 +84,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                                     recognized = true
                                 }
                                 val moduleEntryId = node.optString("moduleEntryId").ifBlank { node.optString("module_entry_id") }
-                                val moduleIsConversation = key == "moduleItems" && moduleEntryId.contains("conversation", ignoreCase = true)
+                                val moduleIsConversation = key == "moduleItems" &&
+                                    (moduleEntryId.contains("conversation", ignoreCase = true) ||
+                                        (moduleEntryId.isNotBlank() && moduleEntryId in seenConversationModuleIds))
                                 filterEntries(
                                     value,
                                     events,
@@ -92,6 +95,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                                     repliedByFollowedIds,
                                     insideConversation = moduleIsConversation,
                                     hasPrecedingTweetInConversation = moduleIsConversation,
+                                    seenConversationModuleIds = seenConversationModuleIds,
                                 )
                             } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
                                 visit(value, depth + 1, profile)
@@ -110,11 +114,22 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
     private fun collectRepliedByFollowedIds(root: JSONObject): Set<String> {
         val tweetsById = HashMap<String, MutableList<Tweet>>()
         val allTweets = ArrayList<Tweet>()
-        val conversationModules = ArrayList<List<Tweet>>()
+        val conversationModulesById = LinkedHashMap<String, MutableList<Tweet>>()
+        val pendingModuleAdditions = LinkedHashMap<String, MutableList<Tweet>>()
+        val anonymousConversationModules = ArrayList<List<Tweet>>()
 
         fun indexTweet(tweet: Tweet) {
             allTweets.add(tweet)
             if (tweet.id.isNotBlank()) tweetsById.getOrPut(tweet.id) { ArrayList() }.add(tweet)
+        }
+
+        fun recordConversationModule(moduleId: String, tweets: List<Tweet>) {
+            if (tweets.isEmpty()) return
+            if (moduleId.isNotBlank()) {
+                conversationModulesById.getOrPut(moduleId) { ArrayList() }.addAll(tweets)
+            } else {
+                anonymousConversationModules.add(tweets)
+            }
         }
 
         fun scanEntries(entries: JSONArray, insideConversation: Boolean): List<Tweet> {
@@ -128,13 +143,14 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     val childConversation = insideConversation || isConversationModule(entryId, content)
                     val moduleTweets = scanEntries(items, childConversation)
                     if (moduleTweets.isNotEmpty() && childConversation) {
-                        conversationModules.add(moduleTweets)
+                        recordConversationModule(entryId, moduleTweets)
                     }
                     continue
                 }
                 val item = content.optJSONObject("itemContent") ?: content
                 if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
-                val components = findConversationComponents(item)
+                val resolvedComponents = findConversationComponents(item)
+                val components = resolvedComponents?.array
                 val containers = if (components != null) {
                     buildList {
                         for (j in 0 until components.length()) {
@@ -160,7 +176,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     }
                 }
                 if (itemTweets.size > 1 && (insideConversation || components != null)) {
-                    conversationModules.add(itemTweets)
+                    anonymousConversationModules.add(itemTweets)
                 }
             }
             return collected
@@ -176,7 +192,13 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                             val moduleEntryId = node.optString("moduleEntryId").ifBlank { node.optString("module_entry_id") }
                             val moduleIsConversation = key == "moduleItems" && moduleEntryId.contains("conversation", ignoreCase = true)
                             val scanned = scanEntries(value, moduleIsConversation)
-                            if (moduleIsConversation && scanned.size > 1) conversationModules.add(scanned)
+                            if (key == "moduleItems" && scanned.isNotEmpty()) {
+                                if (moduleIsConversation) {
+                                    recordConversationModule(moduleEntryId, scanned)
+                                } else if (moduleEntryId.isNotBlank()) {
+                                    pendingModuleAdditions.getOrPut(moduleEntryId) { ArrayList() }.addAll(scanned)
+                                }
+                            }
                         } else if (key !in setOf("quoted_status_result", "retweeted_status_result", "user_results", "tweet_results")) {
                             walk(value, depth + 1)
                         }
@@ -187,6 +209,10 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         }
 
         walk(root, 0)
+        for ((moduleId, added) in pendingModuleAdditions) {
+            conversationModulesById[moduleId]?.addAll(added)
+        }
+        val conversationModules = conversationModulesById.values.filter { it.size > 1 } + anonymousConversationModules
         val exempted = HashSet<String>()
         val queue = ArrayDeque<Tweet>()
         val visitedTweets = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Tweet, Boolean>())
@@ -278,6 +304,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         repliedByFollowedIds: Set<String>,
         insideConversation: Boolean = false,
         hasPrecedingTweetInConversation: Boolean = false,
+        seenConversationModuleIds: MutableSet<String> = HashSet(),
     ) {
         val firstTweetEntryIndex = if (insideConversation && !hasPrecedingTweetInConversation) {
             (0 until entries.length()).firstOrNull { idx -> entryHasTweet(entries.optJSONObject(idx)) }
@@ -293,6 +320,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             if (items != null) {
                 val originalCount = items.length()
                 val childConversation = insideConversation || isConversationModule(entryId, content)
+                if (childConversation && entryId.isNotBlank()) seenConversationModuleIds.add(entryId)
                 filterEntries(
                     items,
                     events,
@@ -301,6 +329,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     repliedByFollowedIds,
                     insideConversation = childConversation,
                     hasPrecedingTweetInConversation = precedingTweetForEntry,
+                    seenConversationModuleIds = seenConversationModuleIds,
                 )
                 if (originalCount > 0 && items.length() == 0) entries.remove(i)
                 continue
@@ -308,10 +337,12 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             val item = content.optJSONObject("itemContent") ?: content
             // Cursors and non-tweet recommendations must remain intact.
             if (item.has("cursorType") || item.has("cursor_type") || entryId.startsWith("cursor-")) continue
-            val components = findConversationComponents(item)
-            if (components != null) {
-                val entrySspSlot = isSspSlot(item) || isSspSlot(content)
-                val entryPromoted = entrySspSlot || hasPromotedMetadata(item, content)
+            val resolvedComponents = findConversationComponents(item)
+            if (resolvedComponents != null) {
+                val components = resolvedComponents.array
+                val outerContexts = (resolvedComponents.wrappers + content).distinct()
+                val entrySspSlot = isSspSlot(item) || isSspSlot(content) || resolvedComponents.wrappers.any { isSspSlot(it) }
+                val entryPromoted = entrySspSlot || hasPromotedMetadata(*outerContexts.toTypedArray())
                 if (entryPromoted) {
                     stats.promoted.incrementAndGet()
                     if (engine.settings.blockPromoted) {
@@ -349,8 +380,8 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     val compSspSlot = isSspSlot(component) || (compInner != null && isSspSlot(compInner))
                     val compContexts = listOfNotNull(container, compInner, component)
                     val ownsOuterEntryContext = j == firstTweetComponentIndex
-                    val socialContexts = if (ownsOuterEntryContext) compContexts + listOf(item, content) else compContexts
-                    val focalContexts = if (singleTweetComponent && ownsOuterEntryContext) compContexts + listOf(item, content) else compContexts
+                    val socialContexts = if (ownsOuterEntryContext) compContexts + outerContexts else compContexts
+                    val focalContexts = if (singleTweetComponent && ownsOuterEntryContext) compContexts + outerContexts else compContexts
                     val inferredReply = precedingTweetForEntry ||
                         (firstTweetComponentIndex != null && j > firstTweetComponentIndex)
                     val hit = evaluateContainer(
@@ -489,20 +520,24 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         }
         val item = content.optJSONObject("itemContent") ?: content
         if (item.has("cursorType") || item.has("cursor_type")) return false
-        val components = findConversationComponents(item)
+        val components = findConversationComponents(item)?.array
         if (components != null) {
             return (0 until components.length()).any { idx -> componentHasTweet(components.optJSONObject(idx)) }
         }
         return containerHasTweet(findTweetContainer(item, 0))
     }
 
-    private fun findConversationComponents(node: JSONObject, depth: Int = 0): JSONArray? {
-        node.optJSONArray("conversationComponents")?.let { return it }
-        node.optJSONArray("conversation_components")?.let { return it }
+    private data class ResolvedComponents(val array: JSONArray, val wrappers: List<JSONObject>)
+
+    private fun findConversationComponents(node: JSONObject, depth: Int = 0): ResolvedComponents? {
+        (node.optJSONArray("conversationComponents") ?: node.optJSONArray("conversation_components"))
+            ?.let { return ResolvedComponents(it, listOf(node)) }
         if (depth >= 3 || node.optJSONObject("tweetResult") != null || node.optJSONObject("tweet_results") != null) return null
         for (key in listOf("content", "itemContent", "item")) {
             node.optJSONObject(key)?.let { child ->
-                findConversationComponents(child, depth + 1)?.let { return it }
+                findConversationComponents(child, depth + 1)?.let { found ->
+                    return ResolvedComponents(found.array, found.wrappers + node)
+                }
             }
         }
         return null
