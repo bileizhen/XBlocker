@@ -78,6 +78,11 @@ class LanguageFilterTest {
         assertEquals("", LanguageCatalog.detectScriptLanguage("नमस्ते सभी को"))
         assertEquals("", LanguageCatalog.detectScriptLanguage("https://t.co/abc @user #tag Hello world!"))
         assertEquals("", LanguageCatalog.detectScriptLanguage("Hola amigos"))
+        // Punctuation, symbols, modifier marks, and invisible fillers inside script blocks are not language evidence
+        assertEquals("", LanguageCatalog.detectScriptLanguage("https://t.co/xyz ・"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("https://t.co/xyz ゠ ー ･ ｰ"))
+        assertEquals("", LanguageCatalog.detectScriptLanguage("100฿ 100Ω \u3164 \u0387"))
+        assertEquals("zh", LanguageCatalog.detectScriptLanguage("中文・测试"))
         // Explicit lang fields remain authoritative
         assertEquals("ru", LanguageCatalog.resolveLanguage("ru", "Привет всем"))
         assertEquals("bg", LanguageCatalog.resolveLanguage("bg", "Благодаря ви"))
@@ -102,6 +107,37 @@ class LanguageFilterTest {
         assertEquals(listOf("ru_user"), out.events.map { it.handle })
         assertTrue(out.json.contains("\"tweet-2\""))
         assertTrue(out.json.contains("\"tweet-3\""))
+    }
+
+    @Test fun `blocking ja and allowlist mode preserve punctuation-only kana-block posts`() {
+        val blockJa = TimelineFilter(RuleEngine(FilterSettings(
+            cloudEnabled = false,
+            blockLanguages = true,
+            languageFilterAllowlist = false,
+            blockedLanguages = setOf("ja"),
+        ), ""))
+        val allowZh = TimelineFilter(RuleEngine(FilterSettings(
+            cloudEnabled = false,
+            blockLanguages = true,
+            languageFilterAllowlist = true,
+            allowedLanguages = setOf("zh"),
+        ), ""))
+        val dotOnlyUnd = tweetObj("1", "https://t.co/xyz ・", lang = "und", handle = "dot_user")
+        val dotOnlyNull = tweetObj("2", "・ ー ゠", lang = null, handle = "punct_user")
+        val zhWithDot = tweetObj("3", "中文・测试", lang = "und", handle = "zh_user")
+        val realJa = tweetObj("4", "こんにちは・世界", lang = "und", handle = "ja_user")
+
+        val outBlockJa = blockJa.filter(envelope(entry(dotOnlyUnd), entry(dotOnlyNull), entry(zhWithDot), entry(realJa)))
+        assertEquals(listOf("ja_user"), outBlockJa.events.map { it.handle })
+        assertTrue(outBlockJa.json.contains("\"tweet-1\""))
+        assertTrue(outBlockJa.json.contains("\"tweet-2\""))
+        assertTrue(outBlockJa.json.contains("\"tweet-3\""))
+
+        val outAllowZh = allowZh.filter(envelope(entry(dotOnlyUnd), entry(dotOnlyNull), entry(zhWithDot), entry(realJa)))
+        assertEquals(listOf("ja_user"), outAllowZh.events.map { it.handle })
+        assertTrue(outAllowZh.json.contains("\"tweet-1\""))
+        assertTrue(outAllowZh.json.contains("\"tweet-2\""))
+        assertTrue(outAllowZh.json.contains("\"tweet-3\""))
     }
 
     @Test fun `blocklist mode blocks selected languages across legacy, details, reposts, and script fallback`() {

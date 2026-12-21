@@ -87,6 +87,15 @@ object LanguageCatalog {
         }
     }
 
+    private fun isBaseLetter(cp: Int): Boolean = when (Character.getType(cp)) {
+        Character.UPPERCASE_LETTER.toInt(),
+        Character.LOWERCASE_LETTER.toInt(),
+        Character.TITLECASE_LETTER.toInt(),
+        Character.OTHER_LETTER.toInt(),
+        -> true
+        else -> false
+    }
+
     /** Detects unambiguous single-language scripts when X omits or marks lang="und"; shared scripts stay indeterminate. */
     fun detectScriptLanguage(text: String): String {
         if (text.isBlank()) return ""
@@ -114,25 +123,28 @@ object LanguageCatalog {
         while (offset < cleaned.length) {
             val cp = cleaned.codePointAt(offset)
             offset += Character.charCount(cp)
-            when (cp) {
-                in 0x3040..0x30FF -> kana++
-                in 0xAC00..0xD7AF, in 0x1100..0x11FF, in 0x3130..0x318F -> hangul++
-                in 0x4E00..0x9FFF, in 0x3400..0x4DBF -> han++
-                in 0x0E00..0x0E7F -> thai++
-                in 0x0980..0x09FF -> bengali++
-                in 0x0B80..0x0BFF -> tamil++
-                in 0x0C00..0x0C7F -> telugu++
-                in 0x0A80..0x0AFF -> gujarati++
-                in 0x0A00..0x0A7F -> gurmukhi++
-                in 0x0C80..0x0CFF -> kannada++
-                in 0x0D00..0x0D7F -> malayalam++
-                in 0x0590..0x05FF -> hebrew++
-                in 0x0370..0x03FF -> greek++
-                in 0x1000..0x109F -> myanmar++
-                in 0x1780..0x17FF -> khmer++
-                in 0x0E80..0x0EFF -> lao++
-                in 0x10A0..0x10FF -> georgian++
-                in 0x0530..0x058F -> armenian++
+            // Ignore punctuation, symbols, combining marks, modifier letters, and invisible Hangul fillers.
+            if (!isBaseLetter(cp) || cp == 0x115F || cp == 0x1160 || cp == 0x3164 || cp == 0xFFA0) continue
+            when (Character.UnicodeScript.of(cp)) {
+                Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA -> kana++
+                Character.UnicodeScript.HANGUL -> hangul++
+                Character.UnicodeScript.HAN -> han++
+                Character.UnicodeScript.THAI -> thai++
+                Character.UnicodeScript.BENGALI -> bengali++
+                Character.UnicodeScript.TAMIL -> tamil++
+                Character.UnicodeScript.TELUGU -> telugu++
+                Character.UnicodeScript.GUJARATI -> gujarati++
+                Character.UnicodeScript.GURMUKHI -> gurmukhi++
+                Character.UnicodeScript.KANNADA -> kannada++
+                Character.UnicodeScript.MALAYALAM -> malayalam++
+                Character.UnicodeScript.HEBREW -> hebrew++
+                Character.UnicodeScript.GREEK -> if (cp in 0x0370..0x03FF || cp in 0x1F00..0x1FFF) greek++
+                Character.UnicodeScript.MYANMAR -> myanmar++
+                Character.UnicodeScript.KHMER -> khmer++
+                Character.UnicodeScript.LAO -> lao++
+                Character.UnicodeScript.GEORGIAN -> georgian++
+                Character.UnicodeScript.ARMENIAN -> armenian++
+                else -> Unit
             }
         }
 
