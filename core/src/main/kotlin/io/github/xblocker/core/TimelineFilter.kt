@@ -140,6 +140,11 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
                     collected.add(tweet)
                     itemTweets.add(tweet)
                     if (tweet.id.isNotBlank()) tweetsById[tweet.id] = tweet
+                    if (tweet.hasRepostedTweet) {
+                        val unwrapped = result.let(::unwrapTweet)
+                        val inner = unwrapped?.let(::findRepostedTweet)?.let(::readTweet)
+                        if (inner != null && inner.id.isNotBlank()) tweetsById.putIfAbsent(inner.id, inner)
+                    }
                 }
                 if (itemTweets.size > 1) {
                     conversationModules.add(itemTweets)
@@ -171,38 +176,55 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         walk(root, 0)
         val exempted = HashSet<String>()
         val queue = ArrayDeque<Tweet>()
-        val visited = HashSet<String>()
+        val visitedIds = HashSet<String>()
+        val visitedTweets = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Tweet, Boolean>())
+
+        fun enqueue(tweet: Tweet) {
+            if (!visitedTweets.add(tweet)) return
+            if (tweet.id.isNotBlank() && !visitedIds.add(tweet.id)) return
+            queue.addLast(tweet)
+        }
+
+        fun exemptTweet(tweet: Tweet) {
+            if (tweet.id.isNotBlank()) exempted.add(tweet.id)
+            if (tweet.repostedTweetId.isNotBlank()) {
+                exempted.add(tweet.repostedTweetId)
+                tweetsById[tweet.repostedTweetId]?.let(::enqueue)
+            }
+            enqueue(tweet)
+        }
+
         for (tweet in allTweets) {
             if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
-                queue.addLast(tweet)
-                if (tweet.id.isNotBlank()) visited.add(tweet.id)
+                enqueue(tweet)
+            }
+        }
+        val positionalPredecessors = HashMap<String, MutableList<Tweet>>()
+        for (module in conversationModules) {
+            for (idx in 1 until module.size) {
+                val tweet = module[idx]
+                if (tweet.inReplyToStatusId.isBlank()) {
+                    if (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) {
+                        for (prev in 0 until idx) exemptTweet(module[prev])
+                    } else if (tweet.id.isNotBlank()) {
+                        val list = positionalPredecessors.getOrPut(tweet.id) { ArrayList() }
+                        for (prev in 0 until idx) list.add(module[prev])
+                    }
+                }
             }
         }
         while (queue.isNotEmpty()) {
             val current = queue.removeFirst()
             val parentId = current.inReplyToStatusId
             if (parentId.isNotBlank() && exempted.add(parentId)) {
-                tweetsById[parentId]?.let { parent ->
-                    if (parent.id.isBlank() || visited.add(parent.id)) queue.addLast(parent)
-                }
+                tweetsById[parentId]?.let(::enqueue)
             }
             val convId = current.conversationId
             if (convId.isNotBlank() && convId != current.id && exempted.add(convId)) {
-                tweetsById[convId]?.let { rootTweet ->
-                    if (rootTweet.id.isBlank() || visited.add(rootTweet.id)) queue.addLast(rootTweet)
-                }
+                tweetsById[convId]?.let(::enqueue)
             }
-        }
-        for (module in conversationModules) {
-            for (idx in 1 until module.size) {
-                val tweet = module[idx]
-                if ((tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle)) &&
-                    tweet.inReplyToStatusId.isBlank()) {
-                    for (prev in 0 until idx) {
-                        val prevId = module[prev].id
-                        if (prevId.isNotBlank()) exempted.add(prevId)
-                    }
-                }
+            if (current.id.isNotBlank()) {
+                positionalPredecessors[current.id]?.forEach(::exemptTweet)
             }
         }
         return exempted
@@ -374,7 +396,10 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             (tweet.hasRepostedTweet && (tweet.isFollowing || tweet.isSelf || engine.isWhitelisted(tweet.handle))) ||
                 (!tweet.hasRepostedTweet && hasSocialRetweet)
         } else false
-        val repliedByFollowed = tweet != null && tweet.id.isNotBlank() && tweet.id in repliedByFollowedIds
+        val repliedByFollowed = tweet != null && (
+            (tweet.id.isNotBlank() && tweet.id in repliedByFollowedIds) ||
+                (tweet.repostedTweetId.isNotBlank() && tweet.repostedTweetId in repliedByFollowedIds)
+            )
         val focal = isFocalTweet(*focalContexts.toTypedArray())
         val hit = when {
             engine.settings.blockPromoted && sspSlot -> Match("视频广告", "SSP:TimelineRtbImageAd", "视频广告")
@@ -561,6 +586,9 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         else -> result
     }
 
+    private fun optNonNullString(obj: JSONObject?, key: String): String =
+        obj?.opt(key)?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
+
     private fun readUserInfo(tweet: JSONObject): UserInfo {
         // The Android payload names the link "user_result", the web payload "user_results".
         val rawUser = tweet.optJSONObject("core")?.let { it.optJSONObject("user_results") ?: it.optJSONObject("user_result") }?.optJSONObject("result")
@@ -569,10 +597,12 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         val userCore = user.optJSONObject("core")
         val verification = user.optJSONObject("verification")
         val perspectives = user.optJSONObject("relationship_perspectives") ?: user.optJSONObject("relationshipPerspectives")
-        val verifiedType = verification?.optString("verified_type").orEmpty()
-            .ifBlank { verification?.optString("verifiedType").orEmpty() }
-            .ifBlank { userLegacy?.optString("verified_type").orEmpty() }
-            .ifBlank { user.optString("verified_type") }
+        val verifiedType = optNonNullString(verification, "verified_type")
+            .ifBlank { optNonNullString(verification, "verifiedType") }
+            .ifBlank { optNonNullString(userLegacy, "verified_type") }
+            .ifBlank { optNonNullString(userLegacy, "verifiedType") }
+            .ifBlank { optNonNullString(user, "verified_type") }
+            .ifBlank { optNonNullString(user, "verifiedType") }
         val rawBlue = user.optBoolean("is_blue_verified") || user.optBoolean("isBlueVerified") ||
             verification?.optBoolean("is_blue_verified") == true || verification?.optBoolean("isBlueVerified") == true ||
             userLegacy?.optBoolean("is_blue_verified") == true || userLegacy?.optBoolean("isBlueVerified") == true
@@ -585,8 +615,8 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             user.optBoolean("is_following") == true ||
             user.optBoolean("isFollowing") == true
         val isSelf = user.optBoolean("is_self") || user.optBoolean("isSelf")
-        val name = userCore?.optString("name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("name").orEmpty()
-        val handle = userCore?.optString("screen_name")?.takeIf { it.isNotEmpty() } ?: userLegacy?.optString("screen_name").orEmpty()
+        val name = optNonNullString(userCore, "name").takeIf { it.isNotEmpty() } ?: optNonNullString(userLegacy, "name")
+        val handle = optNonNullString(userCore, "screen_name").takeIf { it.isNotEmpty() } ?: optNonNullString(userLegacy, "screen_name")
         return UserInfo(name, handle, isBlueVerified, isFollowing, isSelf)
     }
 
@@ -634,36 +664,50 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
         val outerUser = readUserInfo(tweet)
         val reposted = findRepostedTweet(tweet)
         val repostedUser = reposted?.let(::readUserInfo)
-        val replyId = statusField("in_reply_to_status_id_str").ifBlank { statusField("in_reply_to_status_id") }
-        val replyReference = tweet.optJSONObject("reply_to_results")?.let { ref ->
-            ref.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() && it != "0" }
-                ?: ref.optJSONObject("result")?.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()
-                    ?.takeIf { it.isNotBlank() && it != "0" }
-        }.orEmpty()
-        val inReplyToStatusId = listOf(replyId, replyReference).firstOrNull { it.isNotBlank() && it != "0" }.orEmpty()
-        val id = statusField("rest_id").ifBlank { statusField("id_str").ifBlank { statusField("id") } }
-        val explicitReply = inReplyToStatusId.isNotBlank()
-        // Thread roots carry conversation_id_str equal to their own id; replies carry the root's.
-        val conversationId = statusField("conversation_id_str")
-        val threadReply = conversationId.isNotBlank() && id.isNotBlank() && conversationId != id
-        val outerLang = statusField("lang")
-        val lang = if (LanguageCatalog.normalizeCode(outerLang).isNotEmpty() || reposted == null) {
-            outerLang
-        } else {
-            val repostedBodies = listOfNotNull(reposted.optJSONObject("details"), reposted.optJSONObject("legacy"), reposted)
-            val innerLang = repostedBodies.asSequence()
-                .mapNotNull { it.opt("lang") }
+        val repostedBodies = reposted?.let { listOfNotNull(it.optJSONObject("details"), it.optJSONObject("legacy"), it) }.orEmpty()
+        fun firstField(bodiesList: List<JSONObject>, key: String, predicate: (String) -> Boolean = { it.isNotBlank() }): String =
+            bodiesList.asSequence()
+                .mapNotNull { it.opt(key) }
                 .filter { it != JSONObject.NULL }
                 .map { it.toString() }
-                .firstOrNull { LanguageCatalog.normalizeCode(it).isNotEmpty() }
-            if (!innerLang.isNullOrEmpty()) {
-                innerLang
-            } else {
-                val innerNote = reposted.optJSONObject("note_tweet")?.optJSONObject("note_tweet_results")?.optJSONObject("result")
-                val innerText = innerNote?.optString("text")?.takeIf { it.isNotBlank() }
-                    ?: repostedBodies.asSequence().mapNotNull { it.opt("full_text") ?: it.opt("text") }
-                        .filter { it != JSONObject.NULL }.map { it.toString() }.firstOrNull { it.isNotBlank() }.orEmpty()
-                LanguageCatalog.detectScriptLanguage(innerText)
+                .firstOrNull(predicate)
+                .orEmpty()
+        fun firstValidLang(bodiesList: List<JSONObject>): String =
+            firstField(bodiesList, "lang") { LanguageCatalog.normalizeCode(it).isNotEmpty() }
+        val nonZero: (String) -> Boolean = { it.isNotBlank() && it != "0" }
+        val replyId = firstField(bodies, "in_reply_to_status_id_str", nonZero)
+            .ifBlank { firstField(bodies, "in_reply_to_status_id", nonZero) }
+        val replyReference = tweet.optJSONObject("reply_to_results")?.let { ref ->
+            ref.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf(nonZero)
+                ?: ref.optJSONObject("result")?.opt("rest_id")?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf(nonZero)
+        }.orEmpty()
+        val inReplyToStatusId = listOf(replyId, replyReference).firstOrNull(nonZero).orEmpty()
+        val id = firstField(bodies, "rest_id", nonZero)
+            .ifBlank { firstField(bodies, "id_str", nonZero) }
+            .ifBlank { firstField(bodies, "id", nonZero) }
+        val repostedTweetId = if (reposted != null) {
+            firstField(repostedBodies, "rest_id", nonZero)
+                .ifBlank { firstField(repostedBodies, "id_str", nonZero) }
+                .ifBlank { firstField(repostedBodies, "id", nonZero) }
+        } else ""
+        val explicitReply = inReplyToStatusId.isNotBlank()
+        // Thread roots carry conversation_id_str equal to their own id; replies carry the root's.
+        val conversationId = firstField(bodies, "conversation_id_str", nonZero)
+        val threadReply = conversationId.isNotBlank() && id.isNotBlank() && conversationId != id
+        val outerLang = firstValidLang(bodies)
+        val lang = when {
+            outerLang.isNotEmpty() -> outerLang
+            reposted == null -> ""
+            else -> {
+                val innerLang = firstValidLang(repostedBodies)
+                if (innerLang.isNotEmpty()) {
+                    innerLang
+                } else {
+                    val innerNote = reposted.optJSONObject("note_tweet")?.optJSONObject("note_tweet_results")?.optJSONObject("result")
+                    val innerText = optNonNullString(innerNote, "text").takeIf { it.isNotBlank() }
+                        ?: firstField(repostedBodies, "full_text").ifBlank { firstField(repostedBodies, "text") }
+                    LanguageCatalog.detectScriptLanguage(innerText)
+                }
             }
         }
         return Tweet(
@@ -678,6 +722,7 @@ class TimelineFilter(private val engine: RuleEngine, val stats: FilterStats = Fi
             isSelf = outerUser.isSelf,
             inReplyToStatusId = inReplyToStatusId,
             conversationId = conversationId,
+            repostedTweetId = repostedTweetId,
             repostedAuthorName = repostedUser?.name.orEmpty(),
             repostedAuthorHandle = repostedUser?.handle.orEmpty(),
             repostedAuthorBlueVerified = repostedUser?.isBlueVerified ?: false,

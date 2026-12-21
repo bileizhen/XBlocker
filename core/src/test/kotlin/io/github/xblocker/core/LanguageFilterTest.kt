@@ -140,6 +140,33 @@ class LanguageFilterTest {
         assertTrue(outAllowZh.json.contains("\"tweet-3\""))
     }
 
+    @Test fun `sentinel details lang falls through to usable legacy lang`() {
+        val tweet = JSONObject().put("__typename", "Tweet").put("rest_id", "88")
+            .put("details", JSONObject().put("full_text", "Hello world").put("lang", "und"))
+            .put("legacy", JSONObject().put("full_text", "Hello world").put("lang", "en"))
+            .put("core", JSONObject().put("user_results", JSONObject().put("result",
+                JSONObject().put("core", JSONObject().put("screen_name", "en_details_und").put("name", "EnUser")))))
+
+        val blockEn = TimelineFilter(RuleEngine(FilterSettings(
+            cloudEnabled = false,
+            blockLanguages = true,
+            languageFilterAllowlist = false,
+            blockedLanguages = setOf("en"),
+        ), ""))
+        val outBlock = blockEn.filter(envelope(entry(tweet)))
+        assertEquals(listOf("en_details_und"), outBlock.events.map { it.handle })
+        assertEquals("lang:en", outBlock.events.single().rule)
+
+        val allowZh = TimelineFilter(RuleEngine(FilterSettings(
+            cloudEnabled = false,
+            blockLanguages = true,
+            languageFilterAllowlist = true,
+            allowedLanguages = setOf("zh"),
+        ), ""))
+        val outAllow = allowZh.filter(envelope(entry(tweet)))
+        assertEquals(listOf("en_details_und"), outAllow.events.map { it.handle })
+    }
+
     @Test fun `blocklist mode blocks selected languages across legacy, details, reposts, and script fallback`() {
         val f = TimelineFilter(RuleEngine(FilterSettings(
             cloudEnabled = false,

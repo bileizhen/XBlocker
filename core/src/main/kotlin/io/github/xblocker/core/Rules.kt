@@ -79,6 +79,7 @@ data class Tweet(
     val isSelf: Boolean = false,
     val inReplyToStatusId: String = "",
     val conversationId: String = "",
+    val repostedTweetId: String = "",
     val repostedAuthorName: String = "",
     val repostedAuthorHandle: String = "",
     val repostedAuthorBlueVerified: Boolean = false,

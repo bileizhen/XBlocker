@@ -205,6 +205,28 @@ class BlueVerifiedFilterTest {
         assertEquals(listOf("trailingblue"), outFallback.events.map { it.handle })
         assertTrue(outFallback.json.contains("\"300\""))
         assertTrue(outFallback.json.contains("\"301\""))
+
+        // Ordering-derived exemption traverses explicit ancestors of the exempted tweet (A <- B <- followedNoMeta)
+        val ancestorA = tweetObj("350", webUser(handle = "blueancestor", blue = true, following = false))
+        val childB = tweetObj("351", webUser(handle = "bluechild", blue = true, following = false), inReplyTo = "350")
+        val followedNoMeta = tweetObj("352", webUser(handle = "friendnometa", blue = false, following = true))
+        val outChain = filter().filter(envelope(entry(ancestorA), conversationModule("conversation-chain", childB, followedNoMeta)))
+        assertTrue(outChain.events.isEmpty(), outChain.events.toString())
+        assertTrue(outChain.json.contains("\"tweet-350\""))
+        assertTrue(outChain.json.contains("\"351\""))
+
+        // Repost by unfollowed user of unfollowed blue status 360 is preserved when followed user replies to 360
+        val origBlue = tweetObj("360", webUser(handle = "repostedblue", blue = true, following = false))
+        val unfollowedRt = tweetObj("361", webUser(handle = "unfollowedrt", blue = false, following = false)).apply {
+            getJSONObject("legacy").put("retweeted_status_result", JSONObject().put("result", origBlue))
+        }
+        val followedReplyToOrig = tweetObj("362", webUser(handle = "friendreply", blue = false, following = true), inReplyTo = "360")
+        val rtInput = envelope(entry(unfollowedRt), entry(followedReplyToOrig))
+        val outPreserveRt = filter().filter(rtInput)
+        assertTrue(outPreserveRt.events.isEmpty(), outPreserveRt.events.toString())
+        assertEquals(rtInput, outPreserveRt.json)
+        val outNoPreserveRt = filter(FilterSettings(blockNonFollowedBlue = true, preserveFollowedBlueReplies = false, cloudEnabled = false)).filter(rtInput)
+        assertEquals(listOf("repostedblue"), outNoPreserveRt.events.map { it.handle })
     }
 
     @Test fun `preserves parent inside Android conversationComponents and when reply only sets conversation_id_str`() {
