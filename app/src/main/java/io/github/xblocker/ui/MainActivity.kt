@@ -208,6 +208,23 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                 vm.message(resources.getString(R.string.unable_to_open_system_settings))
         } else vm.message(resources.getString(R.string.notification_permission_is_required_to_show_live))
     }
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.onStoragePermissionReturned()
+    }
+    val legacyWritePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        vm.onStoragePermissionReturned()
+    }
+    fun launchAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            runCatching { allFilesAccessLauncher.launch(io.github.xblocker.download.MediaStorage.allFilesAccessIntent(context)) }
+                .onFailure { vm.message(resources.getString(R.string.unable_to_open_system_settings)) }
+        } else {
+            legacyWritePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+    fun toggleHideMediaFromGallery(enabled: Boolean) {
+        if (!vm.setHideMediaFromGallery(enabled)) launchAllFilesAccess()
+    }
     // The OEM autostart / live-activity switches have no runtime API, so a one-time
     // post-install guide deep-links to the closest settings page instead.
     var showOemGuide by rememberSaveable { mutableStateOf(false) }
@@ -341,6 +358,12 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                 MediaScreen(
                     folder = mediaFolder,
                     onFolderChange = { mediaFolder = it },
+                    refreshToken = state.mediaRefreshToken,
+                    hideMediaFromGallery = state.hideMediaFromGallery,
+                    hasAllFilesAccess = state.hasAllFilesAccess,
+                    legacyMedia = state.legacyMedia,
+                    onGrantStorageAccess = { vm.preparePermissionForHideSync(); launchAllFilesAccess() },
+                    onOpenMigration = vm::openMigrationDialog,
                     modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
                     contentPadding = PaddingValues(
                         top = padding.calculateTopPadding() + 12.dp,
@@ -444,6 +467,8 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                         onOpenAbout = { if (backStack.size == 1) backStack = backStack + 6 },
                         onToggleFluidCloud = ::toggleFluidCloud,
                         onToggleFocusNotification = ::toggleFocusNotification,
+                        onToggleHideMediaFromGallery = ::toggleHideMediaFromGallery,
+                        onOpenMediaMigration = vm::openMigrationDialog,
                         onSendLog = { showLogDialog = true },
                     )
                     7 -> {
@@ -521,7 +546,7 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
             // A saved-media folder is local state, so it must own the gesture regardless of
             // predictive back; only page pops keep the non-predictive handler.
             isBackEnabled = ((backStack.size > 1 && !usePredictiveBack) || mediaFolder != null) &&
-                editor.isEmpty() && !preview && !showRejected && !confirmClear && !showLogDialog && availableUpdate == null,
+                editor.isEmpty() && !preview && !showRejected && !confirmClear && !showLogDialog && !state.showMigrationDialog && availableUpdate == null,
             onBackCompleted = { if (mediaFolder != null) mediaFolder = null else navigateBack() },
         )
         // Keep overlays outside the entries: a transition must not mount each
@@ -575,6 +600,58 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
         PreviewDialog(preview, state, onDismiss = { preview = false })
         UpdateResultDialog(state.activation, vm::dismissActivation, vm::retryActivation)
         SendLogDialog(showLogDialog, state, onDismissRequest = { showLogDialog = false })
+        val migrationProgress = state.migrationProgress
+        val migrationLegacy = state.legacyMedia
+        SuperDialog(
+            show = state.showMigrationDialog,
+            title = resources.getString(R.string.media_migration_title),
+            summary = if (migrationProgress != null) {
+                resources.getString(R.string.media_migration_running, migrationProgress.done, migrationProgress.total)
+            } else if (migrationLegacy != null && migrationLegacy.fileCount > 0) {
+                resources.getString(R.string.media_migration_summary_count, migrationLegacy.fileCount, formatBytes(migrationLegacy.totalBytes))
+            } else {
+                resources.getString(R.string.media_migration_summary)
+            },
+            onDismissRequest = { if (migrationProgress == null) vm.dismissMigrationDialog() },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (migrationProgress != null) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        progress = if (migrationProgress.total > 0) {
+                            (migrationProgress.done.toFloat() / migrationProgress.total).coerceIn(0f, 1f)
+                        } else null,
+                    )
+                } else {
+                    Text(resources.getString(R.string.media_migration_hidden_note), fontSize = 13.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    if (!state.hasAllFilesAccess && Build.VERSION.SDK_INT >= 30) {
+                        Text(resources.getString(R.string.media_migration_permission_note), fontSize = 13.sp,
+                            color = MiuixTheme.colorScheme.primary)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextButton(resources.getString(R.string.not_now), onClick = vm::dismissMigrationDialog, modifier = Modifier.weight(1f))
+                        if (!state.hasAllFilesAccess) {
+                            Button(
+                                onClick = { vm.preparePermissionForMigration(); launchAllFilesAccess() },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColorsPrimary(),
+                            ) {
+                                Text(resources.getString(R.string.media_migration_grant_and_start))
+                            }
+                        } else {
+                            Button(
+                                onClick = vm::startMediaMigration,
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColorsPrimary(),
+                            ) {
+                                Text(resources.getString(R.string.media_migration_start))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         SuperDialog(show = showOemGuide, title = resources.getString(R.string.startup_guide_title),
             summary = resources.getString(R.string.startup_guide_summary), onDismissRequest = { dismissOemGuide() }) {
             Text(resources.getString(R.string.startup_guide_autostart_hint), fontSize = 13.sp)

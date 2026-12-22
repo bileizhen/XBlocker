@@ -9,21 +9,29 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
+import androidx.work.ForegroundInfo
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import io.github.xblocker.data.Repository
 import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketException
 import java.net.URI
 import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 
-/** Scoped-storage writer. Never sends X cookies, authorization headers, or arbitrary URLs. */
+/** Writes verified X CDN media to DCIM/X/ via direct file I/O (when granted) or MediaStore fallback. */
 class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     private val prefs = context.getSharedPreferences("media_download_pending", Context.MODE_PRIVATE)
     private val chinese get() = applicationContext.resources.configuration.locales[0].language == "zh"
@@ -34,9 +42,34 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
         return download()
     }
 
+    override fun getForegroundInfo(): ForegroundInfo {
+        val folder = runCatching { MediaDownloadPolicy.folder(inputData.getString("folder")) }.getOrDefault("")
+        return buildForegroundInfo(MediaDownloadPolicy.relativePath(folder))
+    }
+
+    private fun buildForegroundInfo(destination: String): ForegroundInfo {
+        ensureChannel()
+        val notification = Notification.Builder(applicationContext, "media_downloads")
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(text("正在下载媒体", "Downloading media"))
+            .setContentText(destination)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setProgress(0, 0, true)
+            .build()
+        val notificationId = (id.hashCode() and 0x7fffffff).coerceAtLeast(2)
+        return if (Build.VERSION.SDK_INT >= 29) {
+            ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(notificationId, notification)
+        }
+    }
+
     @RequiresApi(29)
     private fun download(): Result {
         var pending: Uri? = null
+        var pendingTempFile: File? = null
+        var targetDir: File? = null
         var connection: HttpsURLConnection? = null
         val resolver = applicationContext.contentResolver
         val started = SystemClock.elapsedRealtime()
@@ -46,10 +79,12 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
         try {
             val folder = MediaDownloadPolicy.folder(inputData.getString("folder"))
             val destination = MediaDownloadPolicy.relativePath(folder)
+            // Best-effort foreground promotion keeps OEM background freezers from killing sockets mid-transfer.
+            runCatching { setForegroundAsync(buildForegroundInfo(destination)).get(1, TimeUnit.SECONDS) }
             // A previous process may have died after inserting an unpublished row. A retry owns the same work ID.
             prefs.getString(id.toString(), null)?.let { old ->
                 val oldUri = Uri.parse(old)
-                resolver.query(oldUri, arrayOf(MediaStore.Downloads.IS_PENDING, MediaStore.Downloads.SIZE), null, null, null)?.use { cursor ->
+                resolver.query(oldUri, arrayOf(MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.SIZE), null, null, null)?.use { cursor ->
                     // The process may also have died immediately after publishing. Preserve that completed file.
                     if (cursor.moveToFirst() && cursor.getInt(0) == 0) {
                         prefs.edit().remove(id.toString()).commit()
@@ -104,14 +139,64 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
                     count += read
                 }
                 MediaDownloadPolicy.verifyHeader(header, count, mime)
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, destination)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                    put(MediaStore.Downloads.DATE_EXPIRES, System.currentTimeMillis() / 1000 + 24 * 60 * 60)
+                if (MediaStorage.hasAllFilesAccess(applicationContext)) {
+                    val hide = runCatching { Repository(applicationContext).hideMediaFromGallery() }.getOrDefault(true)
+                    MediaStorage.ensureNoMediaMarker(applicationContext, hide)
+                    val dir = MediaStorage.folderDir(folder)
+                    targetDir = dir
+                    if (!dir.exists() && !dir.mkdirs()) throw IOException("Could not create $destination directory")
+                    val finalFile = File(dir, filename)
+                    val tempFile = File(dir, ".$filename.xblocker.tmp")
+                    pendingTempFile = tempFile
+                    var total = count.toLong()
+                    var lastProgress = 0L
+                    FileOutputStream(tempFile).use { output ->
+                        output.write(header, 0, count)
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            checkRunning(started)
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            require(total <= kind.maxBytes) { "Media exceeds download size limit" }
+                            output.write(buffer, 0, read)
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastProgress >= 1000) {
+                                lastProgress = now
+                                setProgressAsync(workDataOf("downloaded" to total))
+                                notifyDownload(filename, total, length, destination)
+                            }
+                        }
+                        output.flush()
+                    }
+                    checkRunning(started)
+                    require(length < 0 || total == length) { "Incomplete media download" }
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!tempFile.renameTo(finalFile)) throw IOException("Could not publish $destination file")
+                    pendingTempFile = null
+                    if (!hide) {
+                        runCatching {
+                            MediaScannerConnection.scanFile(applicationContext, arrayOf(finalFile.absolutePath), arrayOf(mime), null)
+                        }
+                    }
+                    val uri = MediaStorage.contentUriForFile(applicationContext, finalFile)
+                    notifyDownload(filename, total, total, destination, uri, mime)
+                    MediaDownloadHistory(applicationContext).finish(batchId, success = true)
+                    return Result.success(workDataOf("uri" to uri.toString(), "path" to finalFile.absolutePath,
+                        "bytes" to total, "message" to "Saved to $destination"))
                 }
-                pending = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                val collection = when (kind) {
+                    MediaDownloadPolicy.Kind.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    MediaDownloadPolicy.Kind.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, destination)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    put(MediaStore.MediaColumns.DATE_EXPIRES, System.currentTimeMillis() / 1000 + 24 * 60 * 60)
+                }
+                pending = resolver.insert(collection, values)
                     ?: throw IOException("Could not create $destination file")
                 require(prefs.edit().putString(id.toString(), pending.toString()).commit()) { "Could not record pending download" }
                 var total = count.toLong()
@@ -134,13 +219,13 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
                         }
                     }
                     output.flush()
-                } ?: throw IOException("Could not open Download/X file")
+                } ?: throw IOException("Could not open DCIM/X file")
                 checkRunning(started)
                 require(length < 0 || total == length) { "Incomplete media download" }
                 val uri = pending
                 val published = resolver.update(uri, ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                    putNull(MediaStore.Downloads.DATE_EXPIRES)
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    putNull(MediaStore.MediaColumns.DATE_EXPIRES)
                 }, null, null)
                 require(published == 1) { "Could not publish media download" }
                 pending = null
@@ -153,20 +238,43 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
         } catch (e: Exception) {
             clearNotification()
             if (e is CancellationException || isStopped) throw CancellationException("Media download cancelled")
-            // Retry transient network errors twice. Validation failures are final.
-            if (e is IOException && runAttemptCount < 2) return Result.retry()
+            // Retry transient network errors and OEM background socket kills. Validation failures are final.
+            if (e is IOException && runAttemptCount < 4) return Result.retry()
             // Final failure: let the next collect run try this media again.
             ledgerKey?.let { MediaDownloadLedger(applicationContext).forget(ledgerFolder, it) }
             MediaDownloadHistory(applicationContext).finish(batchId, success = false,
                 rateLimited = e.message?.contains("HTTP 429") == true)
-            val message = (e.message ?: "Media download failed").take(200)
+            val message = formatFailureMessage(e).take(200)
             notifyFailure(message)
             return Result.failure(workDataOf("message" to message))
         } finally {
             connection?.disconnect()
+            pendingTempFile?.let { tmp ->
+                runCatching { tmp.delete() }
+                targetDir?.let(MediaStagingStore::pruneEmptySubfolder)
+            }
             pending?.let { uri ->
                 if (runCatching { resolver.delete(uri, null, null) }.isSuccess) prefs.edit().remove(id.toString()).commit()
             }
+        }
+    }
+
+    private fun formatFailureMessage(e: Exception): String {
+        val raw = e.message.orEmpty()
+        if (e is SocketException && (raw.contains("connection abort", ignoreCase = true) ||
+                raw.contains("ECONNABORTED", ignoreCase = true))) {
+            return text(
+                "后台网络被系统冻结中断，请允许 XBlocker 后台运行后重试",
+                "Background network was interrupted by system; allow XBlocker background activity and retry",
+            )
+        }
+        return raw.ifEmpty { "Media download failed" }
+    }
+
+    private fun ensureChannel() {
+        runCatching {
+            applicationContext.getSystemService(NotificationManager::class.java)
+                ?.createNotificationChannel(NotificationChannel("media_downloads", text("媒体下载", "Media downloads"), NotificationManager.IMPORTANCE_LOW))
         }
     }
 
@@ -182,12 +290,18 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
     private fun notifyFailure(message: String) {
         if (Build.VERSION.SDK_INT >= 33 && applicationContext.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         runCatching {
+            ensureChannel()
             val manager = applicationContext.getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel("media_downloads", text("媒体下载", "Media downloads"), NotificationManager.IMPORTANCE_LOW))
-            manager.notify(id.toString(), 1, Notification.Builder(applicationContext, "media_downloads")
+            val launch = applicationContext.packageManager.getLaunchIntentForPackage(applicationContext.packageName)
+            val pending = launch?.let {
+                PendingIntent.getActivity(applicationContext, id.hashCode(), it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            }
+            val builder = Notification.Builder(applicationContext, "media_downloads")
                 .setSmallIcon(android.R.drawable.stat_notify_error)
                 .setContentTitle(text("媒体下载失败", "Media download failed"))
-                .setContentText(message).setAutoCancel(true).build())
+                .setContentText(message).setAutoCancel(true)
+            if (pending != null) builder.setContentIntent(pending)
+            manager.notify(id.toString(), 1, builder.build())
         }
     }
 

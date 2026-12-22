@@ -364,4 +364,26 @@
     <string name="media_status_limited">%1$d rate-limited</string>
     <string name="media_status_failed">%1$d failed</string>
     <string name="media_status_pending">%1$d in progress</string>
+    <string name="hide_media_from_gallery">Hide saved album from gallery</string>
+    <string name="hide_media_from_gallery_summary">Save to DCIM/X/ and write .nomedia so system galleries do not scan saved media. Media remains browsable in XBlocker.</string>
+    <string name="hide_media_from_gallery_needs_permission">Save to DCIM/X/. Grant All Files Access to write .nomedia and keep system galleries from scanning saved media.</string>
+    <string name="media_hidden_album_permission_title">Grant All Files Access for hidden album</string>
+    <string name="media_hidden_album_permission_summary">Required to write DCIM/X/.nomedia and view hidden media here.</string>
+    <string name="media_gallery_hidden_applied">DCIM/X/ is now hidden from system galleries (.nomedia)</string>
+    <string name="media_gallery_visible_applied">DCIM/X/ is now visible to system galleries</string>
+    <string name="media_storage_permission_required">All Files Access is required to manage DCIM/X/.nomedia and migrate files</string>
+    <string name="migrate_legacy_media">Migrate legacy media</string>
+    <string name="migrate_legacy_media_summary">Move previously downloaded files from Download/X/ to DCIM/X/</string>
+    <string name="migrate_legacy_media_summary_count">Move %1$d items (%2$s) from Download/X/ to DCIM/X/</string>
+    <string name="media_migration_title">Migrate saved media</string>
+    <string name="media_migration_summary">The media save location has changed from Download/X/ to /storage/emulated/0/DCIM/X/. Migrate your existing downloads now?</string>
+    <string name="media_migration_summary_count">The media save location has changed to /storage/emulated/0/DCIM/X/. Found %1$d legacy items (%2$s) in Download/X/. Migrate now?</string>
+    <string name="media_migration_hidden_note">The album is hidden from system galleries (.nomedia) by default and can be toggled in Settings.</string>
+    <string name="media_migration_permission_note">Grant All Files Access so XBlocker can move all files and write .nomedia.</string>
+    <string name="media_migration_grant_and_start">Grant &amp; migrate</string>
+    <string name="media_migration_start">Migrate now</string>
+    <string name="media_migration_running">Migrating %1$d / %2$d…</string>
+    <string name="media_migration_done">Migrated %1$d items to DCIM/X/</string>
+    <string name="media_migration_partial">Migrated %1$d, skipped %2$d, failed %3$d</string>
+    <string name="media_migration_none">No legacy media found in Download/X/</string>
 </resources>

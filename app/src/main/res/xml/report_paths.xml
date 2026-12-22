@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="bugreports" path="bugreports/" />
     <cache-path name="updates" path="updates/" />
+    <external-path name="dcim_x" path="DCIM/X/" />
+    <external-path name="download_x" path="Download/X/" />
 </paths>

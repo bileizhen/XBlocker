@@ -1,64 +1,279 @@
 package io.github.xblocker.hook
 
 import java.net.URI
+import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /** Selection is scoped to the viewer's current model, never the last observed network URL. */
 internal object HostMediaSelection {
     data class Media(val url: String, val mediaId: String, val type: String, val tweetId: String)
     data class Variant(val url: String, val bitrate: Int?, val mime: String)
     data class User(val id: String, val handle: String, val name: String?, val avatar: String?)
+    data class PostContext(val user: User?, val items: List<Media>)
 
     /**
      * The tweet author shown in the viewer, found in the same captured state as the media.
-     * X's user model prints as ProfileUser(id=..., screenName=..., name=...).
+     * X's user models print as ProfileUser/MinimalUser/SerializableXUser(id=..., screenName=..., name=...).
+     *
+     * Uses prioritized BFS (not DFS) so large viewer components with dozens of injected services
+     * (e.g. MediaGalleryComponent, VideoTabComponent) do not exhaust the budget before reaching
+     * StateFlow/navigation/post fields. When [selected] or [media] is provided, prefers a post
+     * object that directly owns that media (avoiding wrong-author attribution in feeds, threads,
+     * reposts, and quote tweets).
      */
-    fun findUser(root: Any?): User? {
-        root ?: return null
+    fun findUser(root: Any?, selected: Any? = null, media: Media? = null): User? =
+        findPostContext(root, selected, media, schema = null).user
+
+    /**
+     * Resolves both the owning tweet author and, when [schema] is provided, all downloadable media
+     * items belonging to the exact post that owns [selected] (in post order, deduplicated by mediaId).
+     */
+    fun findPostContext(
+        root: Any?,
+        selected: Any? = null,
+        media: Media? = null,
+        schema: MediaModelSchema? = null,
+    ): PostContext {
+        val fallbackItems = listOfNotNull(media)
+        root ?: return PostContext(null, fallbackItems)
         val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        var budget = 256
-        var found: User? = null
-        fun parse(value: Any): User? {
-            val text = runCatching { value.toString() }.getOrNull() ?: return null
-            if (!text.startsWith("ProfileUser(id=")) return null
-            val id = text.substringAfter("ProfileUser(id=", "").substringBefore(", screenName=", "")
-            if (!id.matches(Regex("\\d{1,32}"))) return null
-            val handle = text.substringAfter(", screenName=", "").substringBefore(", name=", "").removePrefix("@")
-            if (!handle.matches(Regex("[A-Za-z0-9_]{1,15}"))) return null
-            val name = text.substringAfter(", name=", "").substringBefore(", verifiedType=", "").takeIf { it != "null" }
-            val avatar = text.substringAfter(", profileImageUrl=", "").substringBefore(", isProtected=", "")
-                .takeIf { it.startsWith("https://pbs.twimg.com/profile_images/") && it.length <= 512 }
-            return User(id, handle, name, avatar)
-        }
-        fun visit(value: Any, depth: Int) {
-            if (found != null || depth > 5 || budget-- <= 0) return
+        val highQueue = ArrayDeque<TraversalNode>()
+        val normalQueue = ArrayDeque<TraversalNode>()
+        val targetMediaId = media?.mediaId
+        val targetTweetId = media?.tweetId?.takeIf { it != targetMediaId }
+        val requireMatch = selected != null || media != null
+        var fallbackSingleUser: User? = null
+        var sawMultipleSingleUsers = false
+
+        fun enqueue(value: Any, depth: Int, fromList: Boolean, highPriority: Boolean) {
+            if (depth > 9) return
+            if (selected != null && value === selected) return
             if (!seen.add(value)) return
-            parse(value)?.let { found = it; return }
-            if (value is Map<*, *>) return
-            // The viewer keeps the tweet list in a collection; look at a bounded prefix.
+            val node = TraversalNode(value, depth, fromList)
+            if (highPriority) highQueue.addLast(node) else normalQueue.addLast(node)
+        }
+
+        enqueue(root, 0, fromList = false, highPriority = true)
+        var budget = 2048
+        while ((highQueue.isNotEmpty() || normalQueue.isNotEmpty()) && budget-- > 0) {
+            val (value, depth, fromList) = if (highQueue.isNotEmpty()) highQueue.removeFirst() else normalQueue.removeFirst()
+            if (value is Lazy<*>) continue
+            parseUser(value)?.let { user ->
+                if (!requireMatch) return PostContext(user, fallbackItems)
+                if (!fromList) {
+                    if (fallbackSingleUser == null) fallbackSingleUser = user
+                    else if (fallbackSingleUser.id != user.id) sawMultipleSingleUsers = true
+                }
+                continue
+            }
+            if (isTerminalValue(value)) continue
             if (value is Iterable<*> || value.javaClass.isArray) {
                 val items = if (value is Iterable<*>) value else (value as? Array<*>)?.asIterable()
-                items?.take(8)?.forEach { child -> if (child != null) visit(child, depth + 1) }
-                return
+                val list = items?.take(32)?.filterNotNull().orEmpty()
+                val multi = fromList || list.size > 1
+                for (child in list) enqueue(child, depth + 1, multi, highPriority = false)
+                continue
             }
             val className = value.javaClass.name
-            if (!className.startsWith("com.x.") && !className.startsWith("com.twitter.")) return
-            var type: Class<*>? = value.javaClass
-            repeat(4) {
-                val owner = type ?: return@repeat
-                for (field in owner.declaredFields) {
-                    if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
-                    val child = runCatching { field.isAccessible = true; field.get(value) }.getOrNull() ?: continue
-                    visit(child, depth + 1)
+            if (isUnwrappableHolder(className)) {
+                val getter = runCatching { value.javaClass.getMethod("getValue") }.getOrNull()
+                if (getter != null) {
+                    val inner = runCatching { getter.invoke(value) }.getOrNull()
+                    if (inner != null) enqueue(inner, depth, fromList, highPriority = true)
+                } else {
+                    for (child in nonStaticObjectFields(value)) {
+                        if (isUnwrappableHolder(child.javaClass.name)) {
+                            enqueue(child, depth, fromList, highPriority = true)
+                        }
+                    }
                 }
-                type = owner.superclass
+                continue
+            }
+            if (value !== root && !isInspectable(value, className)) continue
+            val fields = nonStaticObjectFields(value)
+            if (requireMatch) {
+                var directUser: User? = null
+                var ambiguousUsers = false
+                for (child in fields) {
+                    val u = parseUser(child) ?: continue
+                    if (directUser == null) directUser = u
+                    else if (directUser.id != u.id) { ambiguousUsers = true; break }
+                }
+                if (directUser != null && !ambiguousUsers) {
+                    val matched = matchSelectedMedia(value, fields, selected, targetMediaId, targetTweetId)
+                    if (matched != null) {
+                        val allMedia = if (schema != null && matched.siblingModels.isNotEmpty()) {
+                            extractDownloadableMedia(matched.siblingModels, schema, fallbackItems)
+                        } else fallbackItems
+                        return PostContext(directUser, allMedia)
+                    }
+                }
+            }
+            for (child in fields) {
+                if (child is Lazy<*> || isTerminalValue(child)) continue
+                val childName = child.javaClass.name
+                val high = !(child is Iterable<*> || child.javaClass.isArray) && isHighPriority(child, childName)
+                enqueue(child, depth + 1, fromList, highPriority = high)
             }
         }
-        visit(root, 0)
-        return found
+        val fallbackUser = if (!sawMultipleSingleUsers) fallbackSingleUser else null
+        return PostContext(fallbackUser, fallbackItems)
     }
+
+    private data class MatchedMedia(val siblingModels: List<Any>)
+
+    private fun extractDownloadableMedia(
+        models: List<Any>,
+        schema: MediaModelSchema,
+        fallback: List<Media>,
+    ): List<Media> {
+        val result = ArrayList<Media>(models.size)
+        val seenIds = HashSet<String>(models.size)
+        for (model in models) {
+            val parsed = fromModel(model, schema) ?: continue
+            if (seenIds.add(parsed.mediaId)) result += parsed
+        }
+        return if (result.isNotEmpty()) result else fallback
+    }
+
+    private data class TraversalNode(val value: Any, val depth: Int, val fromList: Boolean)
+
+    private fun parseUser(value: Any): User? {
+        if (isTerminalValue(value) || value is Iterable<*> || value.javaClass.isArray ||
+            value is kotlin.Function<*> || value is Lazy<*>) return null
+        if (isUnwrappableHolder(value.javaClass.name)) return null
+        val text = runCatching { value.toString() }.getOrNull() ?: return null
+        val prefix = USER_PREFIXES.firstOrNull { text.startsWith(it) } ?: return null
+        val id = text.substringAfter(prefix, "")
+            .substringBefore(", screenName=", "")
+            .removePrefix("UserIdentifier(id=")
+            .removeSuffix(")")
+        if (!USER_ID.matches(id)) return null
+        val handle = text.substringAfter(", screenName=", "").substringBefore(", name=", "").removePrefix("@")
+        if (!HANDLE.matches(handle)) return null
+        val name = text.substringAfter(", name=", "")
+            .substringBefore(", verifiedType=")
+            .substringBefore(", profileImageUrl=")
+            .takeIf { it.isNotBlank() && it != "null" && it.length <= 128 && it.none(Char::isISOControl) }
+        val avatar = text.substringAfter(", profileImageUrl=", "")
+            .substringBefore(", ").substringBefore(")")
+            .takeIf { it.startsWith("https://pbs.twimg.com/profile_images/") && it.length <= 512 }
+        return User(id, handle, name, avatar)
+    }
+
+    private fun isTerminalValue(value: Any): Boolean = value is String || value is Number ||
+        value is Boolean || value is Char || value is Enum<*> || value is Class<*> ||
+        value is Map<*, *> || value is Throwable
+
+    private fun isUnwrappableHolder(className: String): Boolean =
+        className.startsWith("kotlinx.coroutines.flow.") ||
+            className.startsWith("androidx.compose.runtime.") ||
+            className.startsWith("com.arkivanov.decompose.value.")
+
+    private fun isInspectable(value: Any, className: String): Boolean {
+        if (className.startsWith("android.") || className.startsWith("androidx.") ||
+            className.startsWith("java.") || className.startsWith("javax.") ||
+            className.startsWith("kotlin.coroutines.") || className.startsWith("kotlinx.coroutines.") ||
+            className.startsWith("okhttp3.") || className.startsWith("okio.")) return false
+        return className.startsWith("com.x.") || className.startsWith("com.twitter.") ||
+            className.startsWith("ai.x.") || value is kotlin.Function<*>
+    }
+
+    private fun isHighPriority(value: Any, className: String): Boolean =
+        isUnwrappableHolder(className) || value is kotlin.Function<*> ||
+            className.startsWith("com.x.models.") || className.startsWith("com.twitter.model.") ||
+            className.startsWith("com.x.navigation.")
+
+    private fun nonStaticObjectFields(value: Any): List<Any> {
+        val result = ArrayList<Any>()
+        var type: Class<*>? = value.javaClass
+        repeat(5) {
+            val owner = type ?: return@repeat
+            if (owner == Any::class.java) return@repeat
+            for (field in owner.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val child = runCatching { field.isAccessible = true; field.get(value) }.getOrNull() ?: continue
+                result += child
+            }
+            type = owner.superclass
+        }
+        return result
+    }
+
+    private fun matchSelectedMedia(
+        owner: Any,
+        fields: List<Any>,
+        selected: Any?,
+        targetMediaId: String?,
+        targetTweetId: String?,
+    ): MatchedMedia? {
+        for (field in fields) {
+            if (isMatchingMediaObject(field, selected, targetMediaId)) return MatchedMedia(listOf(field))
+            if (field is Iterable<*> || field.javaClass.isArray) {
+                val items = if (field is Iterable<*>) field else (field as? Array<*>)?.asIterable()
+                if (items != null) {
+                    val collected = ArrayList<Any>()
+                    var matched = false
+                    var count = 0
+                    for (item in items) {
+                        if (count++ >= 16) break
+                        if (item == null) continue
+                        collected += item
+                        if (!matched && isMatchingMediaObject(item, selected, targetMediaId)) matched = true
+                    }
+                    if (matched) return MatchedMedia(collected)
+                }
+            }
+        }
+        if (targetTweetId != null) {
+            val hasIdField = fields.any { field ->
+                !isTerminalValue(field) && !(field is Iterable<*>) && !field.javaClass.isArray &&
+                    runCatching { field.toString() }.getOrNull() == targetTweetId
+            }
+            if (hasIdField) {
+                val printed = runCatching { owner.toString() }.getOrNull()
+                if (printed != null && (printed.startsWith("CanonicalPost(id=$targetTweetId,") ||
+                        printed.startsWith("CanonicalPost(id=PostIdentifier(value=$targetTweetId)"))) {
+                    return MatchedMedia(emptyList())
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isMatchingMediaObject(candidate: Any, selected: Any?, targetMediaId: String?): Boolean {
+        if (selected != null && (candidate === selected || runCatching { candidate == selected }.getOrDefault(false))) {
+            return true
+        }
+        if (targetMediaId == null || isTerminalValue(candidate) || candidate is Iterable<*> ||
+            candidate.javaClass.isArray || candidate is kotlin.Function<*> || candidate is Lazy<*>) return false
+        var hasMatchingStringField = false
+        var type: Class<*>? = candidate.javaClass
+        repeat(3) {
+            val owner = type ?: return@repeat
+            if (owner == Any::class.java) return@repeat
+            for (field in owner.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type != String::class.java) continue
+                val value = runCatching { field.isAccessible = true; field.get(candidate) as? String }.getOrNull()
+                if (value == targetMediaId) {
+                    hasMatchingStringField = true
+                    break
+                }
+            }
+            if (hasMatchingStringField) return@repeat
+            type = owner.superclass
+        }
+        if (!hasMatchingStringField) return false
+        val text = runCatching { candidate.toString() }.getOrNull() ?: return false
+        return text.startsWith("MediaContent") || text.contains("mediaId=$targetMediaId")
+    }
+
+    private val USER_PREFIXES = listOf("ProfileUser(id=", "MinimalUser(id=", "SerializableXUser(id=")
+    private val USER_ID = Regex("\\d{1,32}")
+    private val HANDLE = Regex("[A-Za-z0-9_]{1,15}")
 
     fun highestMp4(variants: List<Variant>): Variant? = variants.filter {
         it.mime.equals("video/mp4", true) && runCatching {
@@ -80,6 +295,48 @@ internal object HostMediaSelection {
             it.substringBefore('=') in setOf("format", "name")
         } + listOf("format=$format", "name=orig")).joinToString("&")
     }
+
+    private val mediaIdFieldCache = ConcurrentHashMap<Class<*>, Field>()
+    private val mediaKindCache = ConcurrentHashMap<Class<*>, String>()
+
+    /**
+     * Fast O(1) mediaId lookup for timeline/grid composables after resolving the proven mediaId
+     * field once per host model class (MediaContentImage / MediaContentVideo / MediaContentGif).
+     */
+    fun mediaIdOf(model: Any?, schema: MediaModelSchema): String? = runCatching {
+        model ?: return null
+        val cls = model.javaClass
+        mediaIdFieldCache[cls]?.let { field ->
+            return (field.get(model) as? String)?.takeIf { mediaId.matches(it) }
+        }
+        val spec = specFor(model, schema.models) ?: return null
+        if (mediaKindCache.size < 32) mediaKindCache[cls] = spec.kind
+        val values = readValues(model, spec)
+        val record = description(model, spec, values) ?: return null
+        val expected = record["mediaId"]?.takeIf { mediaId.matches(it) } ?: return null
+        val matchingFields = spec.fields.mapNotNull { candidate ->
+            if (candidate.type != "java.lang.String") return@mapNotNull null
+            val owner = generateSequence(cls as Class<*>?) { it.superclass }.take(8)
+                .singleOrNull { it.name == candidate.owner } ?: return@mapNotNull null
+            val field = runCatching { owner.getDeclaredField(candidate.name).apply { isAccessible = true } }.getOrNull()
+                ?: return@mapNotNull null
+            if (runCatching { field.get(model) as? String }.getOrNull() == expected) field else null
+        }
+        if (matchingFields.size == 1 && mediaIdFieldCache.size < 32) {
+            mediaIdFieldCache[cls] = matchingFields[0]
+            return expected
+        }
+        stringProperty(record, values, "mediaId")?.takeIf { mediaId.matches(it) }
+    }.getOrNull()
+
+    fun isVideoModel(model: Any?, schema: MediaModelSchema): Boolean = runCatching {
+        model ?: return false
+        val cls = model.javaClass
+        mediaKindCache[cls]?.let { return it == "video" }
+        val spec = specFor(model, schema.models) ?: return false
+        if (mediaKindCache.size < 32) mediaKindCache[cls] = spec.kind
+        spec.kind == "video"
+    }.getOrDefault(false)
 
     /** X's own Download Video row is gated on this model flag; null means the model does not expose it. */
     fun isDownloadable(model: Any?, schema: MediaModelSchema): Boolean? = runCatching {

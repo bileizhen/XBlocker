@@ -87,6 +87,21 @@ internal data class MediaMenuTargets(
     val videoTrays: List<String> = emptyList(),
     val videoRows: List<String> = emptyList(),
     val profile: ProfileMediaTargets? = null,
+    // Unified fullscreen media viewer menu (12.53+): LoadIn4k/Quality/Save/Speed enum, option
+    // builder, dropdown popup (photos/GIFs), bottom tray (videos/photos), and row/tray renderers
+    // used to inject "Save all" on multi-media posts.
+    val mediaMenuEnum: String? = null,
+    val mediaOptions: String? = null,
+    val mediaPopup: String? = null,
+    val mediaTray: String? = null,
+    val mediaPopupRow: String? = null,
+    val mediaTrayRender: String? = null,
+    val mediaTrayActionCtor: String? = null,
+    // Feed/profile media card overlay (draw-phase badge on saved media, zero slot-table changes).
+    val mediaCardRenderer: String? = null,
+    val drawWithContent: String? = null,
+    val drawContent: String? = null,
+    val mutableIntStateCtor: String? = null,
 ) {
     fun toJson() = JSONObject().put("models", models.toJson()).put("videoMenus", JSONArray(videoMenus))
         .put("photoSheet", photoSheet).put("photoPopup", photoPopup).put("sheetRender", sheetRender)
@@ -95,26 +110,37 @@ internal data class MediaMenuTargets(
         .put("downloadIconField", downloadIconField)
         .put("videoTrays", JSONArray(videoTrays)).put("videoRows", JSONArray(videoRows))
         .put("profile", profile?.toJson())
+        .put("mediaMenuEnum", mediaMenuEnum).put("mediaOptions", mediaOptions)
+        .put("mediaPopup", mediaPopup).put("mediaTray", mediaTray)
+        .put("mediaPopupRow", mediaPopupRow).put("mediaTrayRender", mediaTrayRender)
+        .put("mediaTrayActionCtor", mediaTrayActionCtor)
+        .put("mediaCardRenderer", mediaCardRenderer).put("drawWithContent", drawWithContent)
+        .put("drawContent", drawContent).put("mutableIntStateCtor", mutableIntStateCtor)
     fun capabilities() = linkedMapOf(
         "videoMenus" to (models.videoClasses.isNotEmpty() && models.variantClasses.isNotEmpty() && videoReady),
         "profileDownload" to (profile != null),
-        "photoMenus" to (models.imageClass != null && (photoSheet != null && sheetReady || photoPopup != null || legacyRows.isNotEmpty())),
+        "photoMenus" to (models.imageClass != null && photoReady),
         "sheetItems" to (itemConstructor != null && itemIdField != null && toImmutable != null),
         "sheetRender" to (sheetRender != null),
-        "popupRow" to (popupRow != null || legacyRows.isNotEmpty()),
+        "popupRow" to (popupRow != null || mediaPopup != null || legacyRows.isNotEmpty()),
         "mediaModels" to models.modelClasses.isNotEmpty(),
     )
     val sheetReady get() = sheetRender != null && itemConstructor != null && itemIdField != null && toImmutable != null
+    val mediaMenuReady get() = mediaMenuEnum != null && (mediaPopup != null || mediaTray != null)
+    val photoReady get() = (photoSheet != null && sheetReady) || photoPopup != null ||
+        (mediaPopup != null && mediaMenuEnum != null) || legacyRows.isNotEmpty()
     val videoReady get() = (videoTrays.isNotEmpty() && videoRows.isNotEmpty()) ||
-        (videoMenus.isNotEmpty() && sheetReady)
+        (videoMenus.isNotEmpty() && sheetReady) || (mediaTray != null && mediaMenuEnum != null)
     fun validate(loader: ClassLoader) {
         videoMenus.forEach { DexMethod(it).getMethodInstance(loader) }
         (videoTrays + videoRows).forEach { DexMethod(it).getMethodInstance(loader) }
         profile?.validate(loader)
-        (listOfNotNull(photoSheet, photoPopup, sheetRender, toImmutable, popupRow) + legacyRows).forEach { DexMethod(it).getMethodInstance(loader) }
-        listOfNotNull(itemConstructor, iconConstructor).forEach { DexMethod(it).getConstructorInstance(loader) }
+        (listOfNotNull(photoSheet, photoPopup, sheetRender, toImmutable, popupRow, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaCardRenderer, drawWithContent, drawContent) + legacyRows)
+            .forEach { DexMethod(it).getMethodInstance(loader) }
+        listOfNotNull(itemConstructor, iconConstructor, mediaTrayActionCtor, mutableIntStateCtor).forEach { DexMethod(it).getConstructorInstance(loader) }
         itemIdField?.let { DexField(it).getFieldInstance(loader) }
         downloadIconField?.let { DexField(it).getFieldInstance(loader) }
+        mediaMenuEnum?.let { loader.loadClass(it) }
         models.modelClasses.forEach { loader.loadClass(it) }
         (models.models + models.variants).forEach { spec -> spec.fields.forEach { f ->
             check(loader.loadClass(f.owner).getDeclaredField(f.name).type.typeName == f.type) { "Cached media field changed" }
@@ -130,7 +156,10 @@ internal data class MediaMenuTargets(
                 j.optJSONArray("legacyRows")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(), s("downloadIconField"),
                 j.optJSONArray("videoTrays")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
                 j.optJSONArray("videoRows")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty(),
-                j.optJSONObject("profile")?.let(ProfileMediaTargets::fromJson))
+                j.optJSONObject("profile")?.let(ProfileMediaTargets::fromJson),
+                s("mediaMenuEnum"), s("mediaOptions"), s("mediaPopup"), s("mediaTray"),
+                s("mediaPopupRow"), s("mediaTrayRender"), s("mediaTrayActionCtor"),
+                s("mediaCardRenderer"), s("drawWithContent"), s("drawContent"), s("mutableIntStateCtor"))
         }
     }
 }
@@ -139,7 +168,7 @@ internal data class MediaMenuResolution(val targets: MediaMenuTargets?, val repo
 
 /** Discovers behavior and shapes, not obfuscated names or a host-version allowlist. */
 internal object MediaMenuLocator {
-    private const val SCHEMA = 12
+    private const val SCHEMA = 15
     private const val PREFS = "xblocker_media_dexkit"
     private const val COMPOSER = "androidx.compose.runtime.Composer"
     private const val MODIFIER = "androidx.compose.ui.Modifier"
@@ -210,20 +239,30 @@ internal object MediaMenuLocator {
         val videoStates = anchored("ShowVideoOptions(").map { it.declaredClassName }.distinct()
         // Legacy builds render the video options as an ActionSheet with one onAction callback.
         val videos = videoStates.mapNotNull { methods(listOf(it, F0, F1, COMPOSER, "int")).singleOrNull() }.map { it.descriptor }.distinct()
-        // The immersive player sheet passes one dismiss callback plus several per-item callbacks,
+        // The immersive player sheet passes dismiss/behavior Function0s plus per-item Function1s,
         // and renders rows from a state-derived enum list instead of an ActionSheet.
         val immersive = videoStates.mapNotNull { state ->
-            val tray = methods(listOf(state, F0, F1, F1, F1, F1, F1, COMPOSER, "int")).singleOrNull()
-                ?: return@mapNotNull null
             val row = methods(listOf(state), "java.util.ArrayList").singleOrNull() ?: return@mapNotNull null
+            val tray = methods(listOf(state, F0, F1, F1, F1, F1, F1, COMPOSER, "int")).singleOrNull()
+                ?: methods(listOf(F0, state, F0, F1, F1, F1, F1, F1, COMPOSER, "int")).singleOrNull()
+                ?: row.callers.filter {
+                    Modifier.isStatic(it.modifiers) && it.returnTypeName == "void" &&
+                        state in it.paramTypeNames && COMPOSER in it.paramTypeNames &&
+                        it.paramTypeNames.count { p -> p == F1 } >= 3
+                }.distinctBy { it.descriptor }.singleOrNull()
+                ?: return@mapNotNull null
             tray.descriptor to row.descriptor
         }
         val trays = immersive.map { it.first }.distinct()
         val rows = immersive.map { it.second }.distinct()
         val item = anchored("ActionSheetItem(id=").singleOrNull()?.declaredClass
-        val constructors = item?.methods.orEmpty().filter { it.isConstructor && it.paramCount == 6 &&
+        val legacyCtor = item?.methods.orEmpty().filter { it.isConstructor && it.paramCount == 6 &&
             it.paramTypeNames.let { p -> p[0] == "java.lang.Object" && p[2] == "java.lang.String" && p[3] == "java.lang.String" && p[4] == "java.lang.Boolean" && p[5] == "int" } }
-        val ctor = constructors.singleOrNull()
+            .singleOrNull()
+        val stringCtor = item?.methods.orEmpty().filter { it.isConstructor && it.paramCount == 4 &&
+            it.paramTypeNames.let { p -> p[0] == "java.lang.Object" && p[2] == "java.lang.String" && p[3] == "int" } }
+            .singleOrNull()
+        val ctor = legacyCtor ?: stringCtor
         val id = item?.fields?.filter { !Modifier.isStatic(it.modifiers) && it.typeName == "java.lang.Object" }?.singleOrNull()?.descriptor
         val icon = ctor?.paramTypes?.get(1)
         val iconCtor = icon?.methods?.filter { it.isConstructor && it.paramTypeNames == listOf("int", "boolean") }?.singleOrNull()?.descriptor
@@ -239,6 +278,129 @@ internal object MediaMenuLocator {
         val enums = bridges.flatMap { b -> b.findMethod { matcher {
             name = "<clinit>"; usingStrings(listOf("Download", "ViewIn4k"), StringMatchType.Equals)
         } } }.map { it.declaredClassName }.distinct().singleOrNull()
+        // Unified fullscreen media viewer menu (12.53+): LoadIn4k/Quality/Save/Speed enum with
+        // an option builder, a dropdown popup for photos/GIFs, and a bottom tray for videos.
+        val mediaMenuEnum = bridges.flatMap { b -> b.findMethod { matcher {
+            name = "<clinit>"; usingStrings(listOf("LoadIn4k", "Quality", "Save", "Speed"), StringMatchType.Equals)
+        } } }.map { it.declaredClassName }.distinct().singleOrNull()
+        val mediaOptionsMethod = if (mediaMenuEnum != null && immutableType != null) {
+            methods(listOf("boolean", null), immutableType).filter { m ->
+                m.paramTypeNames.getOrNull(1) != "java.lang.Object" &&
+                    m.usingFields.any { it.field.declaredClassName == mediaMenuEnum }
+            }.singleOrNull()
+        } else null
+        val mediaOptions = mediaOptionsMethod?.descriptor
+        val mediaMenuOwner = mediaOptionsMethod?.declaredClassName
+        val mediaPopup = if (mediaMenuEnum != null && immutableType != null) {
+            methods(listOf("boolean", F0, F0, F0, immutableType, COMPOSER, "int"))
+                .let { list -> if (mediaMenuOwner != null) list.filter { it.declaredClassName == mediaMenuOwner } else list }
+                .unique()
+        } else null
+        val mediaTray = if (mediaMenuEnum != null && immutableType != null) {
+            methods(listOf(F0, F0, F0, null, immutableType, COMPOSER, "int"))
+                .let { list -> if (mediaMenuOwner != null) list.filter { it.declaredClassName == mediaMenuOwner } else list }
+                .unique()
+        } else null
+        val mediaPopupRow = if (mediaPopup != null && icon != null) {
+            methods(listOf("java.lang.String", F0, MODIFIER, icon.name, "boolean", null,
+                "boolean", "boolean", "boolean", "boolean", "java.lang.String", null,
+                COMPOSER, "int", "int", "int")).unique()
+        } else null
+        val mediaTrayRender = if (mediaTray != null) {
+            val candidates = methods(listOf(F0, "java.util.List", F0, MODIFIER, COMPOSER, "int", "int"))
+            candidates.filter { m -> m.callers.any { it.descriptor == mediaTray } }.unique() ?: candidates.unique()
+        } else null
+        val mediaTrayActionCtor = if (mediaTray != null && icon != null) {
+            bridges.flatMap { b -> b.findMethod { matcher {
+                name = "<init>"; paramTypes(listOf(icon.name, "java.lang.String", F0))
+            } } }.filter { ctor -> ctor.callers.any { it.descriptor == mediaTray } }
+                .distinctBy { it.descriptor }.singleOrNull()?.descriptor
+        } else null
+        // Feed/profile media card overlay: discover the shared single-media composable plus Compose's
+        // drawWithContent modifier, ContentDrawScope.drawContent(), and SnapshotMutableIntState ctor.
+        val mediaBaseClass = models.imageClass?.let { imageClass ->
+            bridges.firstNotNullOfOrNull { it.getClassData(imageClass) }?.superClass?.name
+                ?.takeIf { base ->
+                    base != "java.lang.Object" && models.videoClasses.any { videoClass ->
+                        bridges.firstNotNullOfOrNull { it.getClassData(videoClass) }?.superClass?.name == base
+                    }
+                }
+        }
+        val mediaCardRenderer = mediaBaseClass?.let { base ->
+            bridges.flatMap { b -> b.findMethod {
+                searchPackages("com.x")
+                matcher {
+                    modifiers(Modifier.STATIC)
+                    returnType = "void"
+                    paramCount(10..26)
+                }
+            } }.filter { m ->
+                m.paramTypeNames.firstOrNull() == base &&
+                    MODIFIER in m.paramTypeNames &&
+                    COMPOSER in m.paramTypeNames
+            }.distinctBy { it.descriptor }.unique()
+        }
+        var drawWithContent: String? = null
+        var drawContent: String? = null
+        if (mediaCardRenderer != null) {
+            val drawCandidates = bridges.flatMap { b -> b.findMethod {
+                searchPackages("androidx.compose.ui.draw")
+                matcher {
+                    modifiers(Modifier.STATIC)
+                    paramTypes(listOf(MODIFIER, F1))
+                    returnType = MODIFIER
+                }
+            } }.distinctBy { it.descriptor }
+            val contentMatches = mutableListOf<String>()
+            val drawContentMatches = mutableListOf<String>()
+            for (candidate in drawCandidates) {
+                val elementClass = candidate.invokes.firstOrNull {
+                    it.isConstructor && it.declaredClassName.startsWith("androidx.compose.ui.draw.") &&
+                        it.paramTypeNames == listOf(F1)
+                }?.declaredClass ?: continue
+                val createMethod = elementClass.methods.firstOrNull {
+                    !it.isConstructor && !Modifier.isStatic(it.modifiers) && it.paramCount == 0 &&
+                        it.returnTypeName.startsWith("androidx.compose.ui.")
+                } ?: continue
+                // R8 may inline the node's 0-arg <init>() into Modifier.Node.<init>() and assign
+                // the Function1 field directly in create(); check both invokes and usingFields.
+                val nodeClass = createMethod.invokes.firstOrNull {
+                    it.isConstructor && it.declaredClassName.startsWith("androidx.compose.ui.draw.") &&
+                        it.paramCount == 0
+                }?.declaredClass ?: createMethod.usingFields.map { it.field }.firstOrNull {
+                    it.declaredClassName != elementClass.name &&
+                        it.declaredClassName.startsWith("androidx.compose.ui.draw.") &&
+                        it.typeName == F1
+                }?.declaredClass ?: continue
+                val drawMethod = nodeClass.methods.firstOrNull {
+                    !it.isConstructor && !Modifier.isStatic(it.modifiers) &&
+                        it.returnTypeName == "void" && it.paramCount == 1 &&
+                        it.paramTypeNames[0].startsWith("androidx.compose.ui.node.")
+                } ?: continue
+                val scopeType = drawMethod.paramTypeNames[0]
+                if (drawMethod.invokes.none { it.declaredClassName == F1 && it.name == "invoke" }) continue
+                val scopeVoidCalls = drawMethod.invokes.filter {
+                    it.declaredClassName == scopeType && it.paramCount == 0 && it.returnTypeName == "void"
+                }
+                if (scopeVoidCalls.isEmpty()) contentMatches += candidate.descriptor
+                else if (scopeVoidCalls.size == 1) drawContentMatches += scopeVoidCalls[0].descriptor
+            }
+            drawWithContent = contentMatches.distinct().singleOrNull()
+            drawContent = drawContentMatches.distinct().singleOrNull()
+        }
+        val mutableIntStateCtor = if (drawWithContent != null) {
+            bridges.flatMap { b -> b.findMethod {
+                searchPackages("androidx.compose.runtime")
+                matcher {
+                    name = "<init>"
+                    paramTypes(listOf("int"))
+                }
+            } }.filter { ctor ->
+                val owner = ctor.declaredClass ?: return@filter false
+                owner.methods.any { it.name == "setValue" && it.paramTypeNames == listOf("java.lang.Object") && it.returnTypeName == "void" } &&
+                    owner.methods.any { it.name == "getValue" && it.paramCount == 0 && it.returnTypeName == "java.lang.Object" }
+            }.distinctBy { it.descriptor }.singleOrNull()?.descriptor
+        } else null
         // Photo action callbacks bind (onAction, Download/ViewIn4k enum, dismiss). Their renderer
         // supplies X's own download icon; never assume an obfuscated global field name or resource ID.
         val downloadIcon = if (enums != null && icon != null) bridges.flatMap { b -> b.findMethod { matcher {
@@ -248,28 +410,29 @@ internal object MediaMenuLocator {
         }.distinctBy { it.descriptor }.singleOrNull()?.descriptor else null
         val row = if (icon != null) methods(listOf("java.lang.String", F0, MODIFIER, icon.name, null,
             "boolean", "boolean", "boolean", null, COMPOSER, "int", "int")).unique() else null
-        val legacyRows = if (popup == null) methods(listOf("kotlin.jvm.functions.Function2", F0, MODIFIER,
+        val legacyRows = if (popup == null && mediaPopup == null) methods(listOf("kotlin.jvm.functions.Function2", F0, MODIFIER,
             "kotlin.jvm.functions.Function2", null, "boolean", null, null, COMPOSER, "int", "int"))
             .filter { it.declaredClassName.startsWith("androidx.compose.material3.") }.map { it.descriptor } else emptyList()
         // Profile header "download all": the native action row, its action model, and the hosted
         // UserProfileMediaTimelineQuery operation. Everything is discovered by stable behavior.
+        val profileImmutableType = immutableType ?: "kotlinx.collections.immutable.c"
         val profileAction = anchored("ProfileMenuItem(text=").singleOrNull()
         val profileActionName = profileAction?.declaredClassName
         val profileRow = if (profileActionName != null) methods(listOf(null, F1, null,
-            "kotlinx.collections.immutable.c", MODIFIER, COMPOSER, "int"))
+            profileImmutableType, MODIFIER, COMPOSER, "int"))
             .filter { method -> method.usingFields.any { it.field.declaredClassName == profileActionName } }
             .singleOrNull() else null
-        // The phone layout renders the k0 "ProfilePrimaryActionButton" list through d.e; tablets
-        // append the same list to d.h after the large follow button.
+        // The phone layout renders the "ProfilePrimaryActionButton" list before the follow button;
+        // tablets append the same list after the large follow button.
         val profileButton = anchored("ProfilePrimaryActionButton(type=").singleOrNull()
         val profileButtonFields = profileButton?.declaredClass?.fields.orEmpty().map { it.descriptor }.toSet()
-        val profileListRow = methods(listOf("kotlinx.collections.immutable.c", F1, MODIFIER, null, COMPOSER, "int"))
+        val profileListRow = methods(listOf(profileImmutableType, F1, MODIFIER, null, COMPOSER, "int"))
             .filter { method -> method.usingFields.any { it.field.descriptor in profileButtonFields } }
             .singleOrNull()
         val profileButtonCtor = profileButton?.declaredClass?.methods
             ?.filter { it.isConstructor && it.paramCount == 3 && it.paramTypeNames.getOrNull(1) == "java.lang.String" }
             ?.singleOrNull()
-        val profileImmutable = methods(listOf("java.lang.Iterable"), "kotlinx.collections.immutable.c").singleOrNull()
+        val profileImmutable = immutable ?: methods(listOf("java.lang.Iterable"), profileImmutableType).unique()
         val profileOperation = bridges.flatMap { bridge -> bridge.findMethod { matcher {
             name = "name"; paramCount = 0; returnType = "java.lang.String"
             usingStrings(listOf("UserProfileMediaTimelineQuery"), StringMatchType.Equals)
@@ -277,16 +440,16 @@ internal object MediaMenuLocator {
         val profileRows = listOfNotNull(profileListRow?.descriptor, profileRow?.descriptor).distinct()
         // The follow/subscribe composable renders after the phone pill row; the pill renderer is
         // the only static (ProfilePrimaryActionButton, Function1, Modifier, Composer, int) method.
-        val profileFollow = profileListRow?.let { row ->
+        val profileFollow = profileListRow?.let { rowMethod ->
             methods(listOf(null, F1, "boolean", MODIFIER, null, "boolean", COMPOSER, "int", "int"))
-                .filter { it.declaredClassName == row.declaredClassName }
+                .filter { it.declaredClassName == rowMethod.declaredClassName }
                 .singleOrNull()
         }
         val profileRenderer = profileButton?.let { button ->
             methods(listOf(button.declaredClassName, F1, MODIFIER, COMPOSER, "int")).singleOrNull()
         }
         // The row's own pills start from Modifier.Companion; R8 merges that singleton into a
-    // self-typed static field, e.g. androidx.compose.ui.q.a (Modifier). Discover it by shape.
+        // self-typed static field, e.g. androidx.compose.ui.q.a (Modifier). Discover it by shape.
         val profileEmptyModifier = profileListRow?.usingFields?.map { it.field }?.firstOrNull { field ->
             // DexKit reports declaredClassName/typeName in dotted form, typeSign in descriptor form.
             Modifier.isStatic(field.modifiers) && field.declaredClassName == field.typeName &&
@@ -300,30 +463,38 @@ internal object MediaMenuLocator {
         }
         // Overflow menu rows are ProfileMenuItem instances listed by a model class and rendered with
         // the profile action callback; both are discovered by shape.
-        val profileMenuItemCtor = profileAction?.declaredClass?.methods
-            ?.filter { it.isConstructor && it.paramCount == 4 && it.paramTypeNames.getOrNull(0) == "java.lang.String" }
-            ?.singleOrNull()
+        val profileMenuItemCtor = profileAction?.declaredClass?.methods?.let { ctors ->
+            ctors.filter { it.isConstructor && it.paramCount == 4 && it.paramTypeNames.getOrNull(0) == "java.lang.String" }
+                .singleOrNull()
+                ?: ctors.filter { it.isConstructor && it.paramCount == 6 &&
+                    it.paramTypeNames.getOrNull(0) == "java.lang.String" && it.paramTypeNames.getOrNull(5) == "int" }
+                    .singleOrNull()
+        }
         val profileMenuModel = profileAction?.let { action ->
             bridges.flatMap { b -> b.findMethod { matcher {
                 name = "<init>"
                 paramTypes(listOf(action.declaredClassName, action.declaredClassName, action.declaredClassName,
-                    action.declaredClassName, action.declaredClassName, "kotlinx.collections.immutable.c"))
+                    action.declaredClassName, action.declaredClassName, profileImmutableType))
             } } }.map { it.declaredClassName }.distinct().singleOrNull()
         }
         val profileMenuRenderer = profileMenuModel?.let { model ->
             methods(listOf(model, F1, F1, MODIFIER, null, null, null, "long", null, null, null, null, null, null,
                 COMPOSER, "int", "int")).singleOrNull()
+                ?: profileListRow?.declaredClass?.methods.orEmpty().filter {
+                    Modifier.isStatic(it.modifiers) && it.returnTypeName == "void" && it.paramCount >= 10 &&
+                        it.paramTypeNames.take(4) == listOf(model, F1, F1, MODIFIER) && COMPOSER in it.paramTypeNames
+                }.distinctBy { it.descriptor }.singleOrNull()
         }
         val profile = if (profileButton != null && profileButtonCtor != null && profileRows.isNotEmpty() &&
             profileImmutable != null && profileOperation != null) {
             ProfileMediaTargets(profileRows, profileButton.declaredClassName,
-                profileButtonCtor.descriptor, profileImmutable.descriptor,
+                profileButtonCtor.descriptor, profileImmutable,
                 profileOperation.declaredClassName, profileOperation.name,
                 profileFollow?.descriptor, profileRenderer?.descriptor, profileEmptyModifier?.descriptor,
                 profileAction?.declaredClassName, profileMenuItemCtor?.descriptor,
                 profileMenuModel, profileMenuRenderer?.descriptor, downloadIcon)
         } else null
-        return MediaMenuTargets(models, videos, photoSheet, popup, render?.descriptor, ctor?.descriptor, id, immutable, iconCtor, row, enums, legacyRows, downloadIcon, trays, rows, profile)
+        return MediaMenuTargets(models, videos, photoSheet, popup, render?.descriptor, ctor?.descriptor, id, immutable, iconCtor, row, enums, legacyRows, downloadIcon, trays, rows, profile, mediaMenuEnum, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaTrayActionCtor, mediaCardRenderer, drawWithContent, drawContent, mutableIntStateCtor)
     }
 
     private fun fingerprint(paths: List<String>, host: String): String {
@@ -339,6 +510,7 @@ internal object MediaMenuLocator {
             .put("durationMs", SystemClock.elapsedRealtime() - started).put("fingerprint", fingerprint)
             .put("items", JSONObject(capabilities)).put("videoEntryCount", t.videoMenus.size)
             .put("videoTrayCount", t.videoTrays.size).put("videoRowCount", t.videoRows.size)
+            .put("mediaMenuReady", t.mediaMenuReady)
             .put("modelCount", t.models.modelClasses.size).put("details", if (capabilities.values.all { it }) "matched" else "partial")
             .put("nativeDownloadIcon", t.downloadIconField != null)
     }

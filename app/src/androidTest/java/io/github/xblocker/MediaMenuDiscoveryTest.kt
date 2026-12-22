@@ -20,7 +20,7 @@ class MediaMenuDiscoveryTest {
         assertNotNull(targets.models.imageClass)
         assertTrue(targets.models.videoClasses.isNotEmpty())
         assertTrue(targets.models.variantClasses.isNotEmpty())
-        assertTrue("No photo path: ${result.report}", targets.photoPopup != null || targets.photoSheet != null || targets.legacyRows.isNotEmpty())
+        assertTrue("No photo path: ${result.report}", targets.photoReady)
         assertEquals(targets, MediaMenuTargets.fromJson(targets.toJson()))
         File(context.filesDir, "media-discovery-${path?.substringAfterLast('/') ?: "installed"}.json")
             .writeText(result.report.put("targets", targets.toJson()).toString())

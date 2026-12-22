@@ -40,8 +40,8 @@ internal object MediaDownloadPolicy {
     }
 
     /**
-     * Optional per-user subfolder under Download/X, e.g. "123456(@handle)". Kept to a strict
-     * character set so neither the host nor WorkManager input can escape the download root.
+     * Optional per-user subfolder under DCIM/X, e.g. "123456(@handle)". Kept to a strict
+     * character set so neither the host nor WorkManager input can escape the media root.
      */
     fun folder(raw: String?): String {
         val value = raw.orEmpty().trim()
@@ -51,8 +51,59 @@ internal object MediaDownloadPolicy {
         return value
     }
 
+    const val ROOT_RELATIVE_PATH = "DCIM/X/"
+    const val LEGACY_RELATIVE_PATH = "Download/X/"
+
     /** MediaStore RELATIVE_PATH always ends with a slash. */
-    fun relativePath(folder: String): String = if (folder.isEmpty()) "Download/X/" else "Download/X/$folder/"
+    fun relativePath(folder: String): String = if (folder.isEmpty()) ROOT_RELATIVE_PATH else "$ROOT_RELATIVE_PATH$folder/"
+
+    fun legacyRelativePath(folder: String): String = if (folder.isEmpty()) LEGACY_RELATIVE_PATH else "$LEGACY_RELATIVE_PATH$folder/"
+
+    fun mimeFromFilename(name: String): String? = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "mp4", "m4v" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        else -> null
+    }
+
+    private const val UUID_SUFFIX =
+        "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?: \\(\\d+\\))?\\.[A-Za-z0-9]+$"
+    private val NUMERIC_SAVED_FILENAME = Regex("^X_(\\d{1,32})_(\\d{1,32})_$UUID_SUFFIX", RegexOption.IGNORE_CASE)
+    private val GENERIC_SAVED_FILENAME = Regex("^X_(.+)_$UUID_SUFFIX", RegexOption.IGNORE_CASE)
+
+    /** Extracts the Twitter mediaId from an XBlocker saved filename X_<tweetId>_<mediaId>_<uuid>.<ext>. */
+    fun extractMediaIdFromFilename(name: String): String? {
+        if (name.startsWith(".") || name.endsWith(".xblocker.tmp")) return null
+        if (mimeFromFilename(name) == null) return null
+        NUMERIC_SAVED_FILENAME.find(name)?.let { return it.groupValues[2] }
+        val body = GENERIC_SAVED_FILENAME.matchEntire(name)?.groupValues?.getOrNull(1) ?: return null
+        val mid = body.length / 2
+        if (body.length >= 3 && body.length % 2 == 1 && body[mid] == '_' &&
+            body.regionMatches(0, body, mid + 1, mid)) {
+            return body.substring(0, mid)
+        }
+        val sep = body.indexOf('_')
+        return if (sep in 1 until body.lastIndex) body.substring(sep + 1) else null
+    }
+
+    /** Generates a collision-free filename in the same directory when migrating files with identical names. */
+    fun uniqueTargetName(name: String, exists: (String) -> Boolean): String {
+        if (!exists(name)) return name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val suffix = if (dot > 0) name.substring(dot) else ""
+        var index = 1
+        while (index < 10_000) {
+            val candidate = "$stem ($index)$suffix"
+            if (!exists(candidate)) return candidate
+            index++
+        }
+        return "${stem}_${System.currentTimeMillis()}$suffix"
+    }
 
     fun key(url: String, tweetId: String, mediaId: String): String = MessageDigest.getInstance("SHA-256")
         .digest("$tweetId\n$mediaId\n$url".toByteArray(Charsets.UTF_8))

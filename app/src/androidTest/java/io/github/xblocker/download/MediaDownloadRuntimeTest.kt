@@ -10,11 +10,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
-/** Opt-in real CDN and scoped-storage test. No download occurs unless mediaDownloadUrl is supplied. */
+/** Opt-in real CDN and storage test. No download occurs unless mediaDownloadUrl is supplied. */
 @RunWith(AndroidJUnit4::class)
 class MediaDownloadRuntimeTest {
-    @Test fun savesRealCdnMediaToPublicDownloadsThenCleansTestFile() {
+    @Test fun savesRealCdnMediaToPublicDcimThenCleansTestFile() {
         val args = InstrumentationRegistry.getArguments()
         val url = args.getString("mediaDownloadUrl").orEmpty()
         assumeTrue(Build.VERSION.SDK_INT >= 29 && url.isNotBlank())
@@ -32,11 +33,22 @@ class MediaDownloadRuntimeTest {
         }
         assertEquals(status.toString(), "SUCCEEDED", status["state"])
         val uri = android.net.Uri.parse(status["uri"] as String)
+        if (MediaStorage.hasAllFilesAccess(context)) {
+            val file = MediaStorage.rootDir().listFiles()?.firstOrNull { it.name.contains("runtime_test_media_test") }
+            assertNotNull("Expected file in DCIM/X/", file)
+            try {
+                assertTrue(file!!.length() > 0)
+                assertTrue((status["bytes"] as Long) > 0)
+            } finally {
+                file?.delete()
+            }
+            return
+        }
         try {
-            context.contentResolver.query(uri, arrayOf(MediaStore.Downloads.RELATIVE_PATH,
-                MediaStore.Downloads.IS_PENDING, MediaStore.Downloads.SIZE), null, null, null)!!.use { cursor ->
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.SIZE), null, null, null)!!.use { cursor ->
                 assertTrue(cursor.moveToFirst())
-                assertEquals("Download/X/", cursor.getString(0))
+                assertEquals("DCIM/X/", cursor.getString(0))
                 assertEquals(0, cursor.getInt(1))
                 assertTrue(cursor.getLong(2) > 0)
             }

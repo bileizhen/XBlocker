@@ -34,6 +34,31 @@ internal class MediaDownloadLedger(context: Context) {
         if (all.remove(key)) prefs.edit().putString(folder, JSONArray(all.toList()).toString()).apply()
     }
 
+    /** Returns every mediaId currently recorded across all folders (used when direct disk scan is unavailable). */
+    fun allMediaIds(): Set<String> = synchronized(LOCK) {
+        val ids = LinkedHashSet<String>()
+        for ((_, raw) in prefs.all) {
+            val text = raw as? String ?: continue
+            runCatching {
+                val array = JSONArray(text)
+                for (i in 0 until array.length()) {
+                    val entry = array.optString(i)
+                    if (entry.isEmpty()) continue
+                    val mid = entry.length / 2
+                    val id = if (entry.length >= 3 && entry.length % 2 == 1 && entry[mid] == '_' &&
+                        entry.regionMatches(0, entry, mid + 1, mid)) {
+                        entry.substring(0, mid)
+                    } else {
+                        val sep = entry.indexOf('_')
+                        if (sep in 1 until entry.lastIndex) entry.substring(sep + 1) else entry
+                    }
+                    if (id.isNotEmpty()) ids += id
+                }
+            }
+        }
+        ids
+    }
+
     private companion object { val LOCK = Any() }
 
     private fun read(folder: String): Set<String> = runCatching {

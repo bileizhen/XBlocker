@@ -52,11 +52,22 @@ class MediaDownloadPolicyTest {
     @Test fun perUserFolderStaysInsideDownloadRoot() {
         assertEquals("123456(@abc_1)", MediaDownloadPolicy.folder(" 123456(@abc_1) "))
         assertEquals("", MediaDownloadPolicy.folder(null))
-        assertEquals("Download/X/", MediaDownloadPolicy.relativePath(""))
-        assertEquals("Download/X/123456(@abc_1)/", MediaDownloadPolicy.relativePath("123456(@abc_1)"))
+        assertEquals("DCIM/X/", MediaDownloadPolicy.relativePath(""))
+        assertEquals("DCIM/X/123456(@abc_1)/", MediaDownloadPolicy.relativePath("123456(@abc_1)"))
+        assertEquals("Download/X/", MediaDownloadPolicy.legacyRelativePath(""))
+        assertEquals("Download/X/123456(@abc_1)/", MediaDownloadPolicy.legacyRelativePath("123456(@abc_1)"))
         listOf("../other", "a/b", "a\\b", "a:b", "a".repeat(65), "x\u0000y").forEach {
             assertThrows(IllegalArgumentException::class.java) { MediaDownloadPolicy.folder(it) }
         }
+    }
+
+    @Test fun mimeInferenceAndCollisionSafeTargetNameWork() {
+        assertEquals("image/jpeg", MediaDownloadPolicy.mimeFromFilename("a.JPG"))
+        assertEquals("video/mp4", MediaDownloadPolicy.mimeFromFilename("b.mp4"))
+        assertEquals(null, MediaDownloadPolicy.mimeFromFilename(".nomedia"))
+        val existing = setOf("photo.jpg", "photo (1).jpg")
+        assertEquals("photo (2).jpg", MediaDownloadPolicy.uniqueTargetName("photo.jpg") { it in existing })
+        assertEquals("fresh.jpg", MediaDownloadPolicy.uniqueTargetName("fresh.jpg") { it in existing })
     }
 
     @Test fun uniqueWorkKeyIncludesMediaAndTweet() {
@@ -64,5 +75,14 @@ class MediaDownloadPolicyTest {
         assertEquals(MediaDownloadPolicy.key(url, "1", "2"), MediaDownloadPolicy.key(url, "1", "2"))
         assertNotEquals(MediaDownloadPolicy.key(url, "1", "2"), MediaDownloadPolicy.key(url, "1", "3"))
         assertEquals(64, MediaDownloadPolicy.key(url, "1", "2").length)
+    }
+
+    @Test fun extractsMediaIdFromSavedFilenames() {
+        assertEquals("2002", MediaDownloadPolicy.extractMediaIdFromFilename("X_2001_2002_a1b2c3d4-1111-2222-3333-444455556666.jpg"))
+        assertEquals("2002", MediaDownloadPolicy.extractMediaIdFromFilename("X_2002_2002_a1b2c3d4-1111-2222-3333-444455556666 (1).mp4"))
+        assertEquals("3_999", MediaDownloadPolicy.extractMediaIdFromFilename("X_3_999_3_999_a1b2c3d4-1111-2222-3333-444455556666.png"))
+        assertEquals(null, MediaDownloadPolicy.extractMediaIdFromFilename(".X_2001_2002_a1b2c3d4-1111-2222-3333-444455556666.jpg.xblocker.tmp"))
+        assertEquals(null, MediaDownloadPolicy.extractMediaIdFromFilename(".nomedia"))
+        assertEquals(null, MediaDownloadPolicy.extractMediaIdFromFilename("random.jpg"))
     }
 }

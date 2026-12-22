@@ -39,4 +39,39 @@ class MediaMenuTargetsTest {
         assertEquals(false, videoTargets().copy(videoRows = emptyList()).capabilities()["videoMenus"])
         assertEquals(false, videoTargets().copy(videoTrays = emptyList()).capabilities()["videoMenus"])
     }
+    @Test fun unifiedMediaViewerMenuRoundTripsAndEnablesPhotoAndVideoCapabilities() {
+        val unified = targets().copy(
+            models = MediaModelSchema(
+                listOf(
+                    MediaModelClass("host.Image", "image", "MediaContentImage(", listOf(MediaModelField("host.Image", "url", "java.lang.String"))),
+                    MediaModelClass("host.Video", "video", "MediaContentVideo(", listOf(MediaModelField("host.Video", "url", "java.lang.String"))),
+                ),
+                listOf(MediaModelClass("host.Variant", "variant", "MediaVariant(", listOf(MediaModelField("host.Variant", "url", "java.lang.String")))),
+            ),
+            videoMenus = emptyList(),
+            photoSheet = null,
+            photoPopup = null,
+            sheetRender = null,
+            popupRow = null,
+            legacyRows = emptyList(),
+            mediaMenuEnum = "host.MenuOption",
+            mediaOptions = "Lhost/Menu;->options(ZLhost/Media;)Lhost/List;",
+            mediaPopup = "Lhost/Menu;->popup()V",
+            mediaTray = "Lhost/Menu;->tray()V",
+            mediaPopupRow = "Lhost/MenuRow;->a()V",
+            mediaTrayRender = "Lhost/TrayRender;->a()V",
+            mediaTrayActionCtor = "Lhost/TrayAction;-><init>()V",
+            mediaCardRenderer = "Lhost/MediaCard;->f()V",
+            drawWithContent = "Landroidx/compose/ui/draw/j;->f()V",
+            drawContent = "Landroidx/compose/ui/node/k0;->a()V",
+            mutableIntStateCtor = "Landroidx/compose/runtime/x1;-><init>(I)V",
+        )
+        assertEquals(unified, MediaMenuTargets.fromJson(unified.toJson()))
+        val capabilities = unified.capabilities()
+        assertEquals(true, capabilities["photoMenus"])
+        assertEquals(true, capabilities["videoMenus"])
+        assertEquals(true, capabilities["popupRow"])
+        assertEquals(false, unified.copy(mediaMenuEnum = null).capabilities()["photoMenus"])
+        assertEquals(false, unified.copy(mediaMenuEnum = null).capabilities()["videoMenus"])
+    }
 }

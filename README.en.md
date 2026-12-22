@@ -30,7 +30,7 @@ Block promoted ads also controls SSP policy disabling, video ad-slot filtering a
 
 DexKit locates media menus, current media models and fields by stable features without a host-version allowlist. Results are cached by APK fingerprint and invalidated by package or matching-policy changes. APK discovery has passed for 12.16.3, 12.19.1, 12.23.1 and 12.35.0; real image/video downloads have been checked on 12.35.0. Older or future architecture changes can still require adaptation; unmatched menus retain their original behavior.
 
-Native media viewer menus support downloading the current image or video to `/storage/emulated/0/Download/X/`, using X's own download icon. Some older builds retain the native Save label. Images use original size; videos use the highest-bitrate available MP4. Android 10 or newer requires no storage permission and supports background downloads with completion notifications. Live streams, external YouTube videos and HLS-only media are unsupported. Per-file limits are 32 MiB for images and 512 MiB for videos.
+Native media viewer menus support downloading the current image or video—plus "Save all (N)" on multi-media posts—to `/storage/emulated/0/DCIM/X/<userId>(@handle)/` (with one-click migration from legacy `Download/X/` and a default-on `.nomedia` toggle to hide downloads from the system gallery), and display a bottom-right "Saved" badge on feed/profile media cards. Images use original size; videos use the highest-bitrate available MP4, streamed in X's foreground process with WorkManager fallback. Live streams, external YouTube videos and HLS-only media are unsupported. Per-file limits are 32 MiB for images and 512 MiB for videos.
 
 After an APK update, the app discovers the entry point and shows the host/module versions, scan or cache results, and activation status. Fully close and reopen X after updating module code. No Root access is requested.
 
@@ -85,7 +85,7 @@ The code is hosted on [GitHub](https://github.com/bileizhen/XBlocker) and also p
 | Android | 9 (API 28) and later |
 | Framework | LSPosed API 101 |
 | FPA embedded loading | Separate `0.3.5-fpa.1` edition, reported usable by the user. See [FPA.md](FPA.md) for setup, validation scope and limitations. |
-| Verified X versions | `12.16.3-release.0`, `12.23.1-prod.01`, `12.35.0-prod.01` (on-device media download verification for this update) |
+| Verified X versions | `12.16.3-release.0`, `12.23.1-prod.01`, `12.35.0-prod.01`, `12.45.1-prod.01`, `12.53.0-prod.01` (on-device media download verification for this update) |
 
 ## Installation
 

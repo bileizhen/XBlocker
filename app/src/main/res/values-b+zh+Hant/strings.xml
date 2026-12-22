@@ -364,4 +364,26 @@
     <string name="media_status_limited">限流 %1$d</string>
     <string name="media_status_failed">失敗 %1$d</string>
     <string name="media_status_pending">下載中 %1$d</string>
+    <string name="hide_media_from_gallery">隱藏已儲存相簿</string>
+    <string name="hide_media_from_gallery_summary">媒體儲存至 DCIM/X/，預設寫入 .nomedia 不被系統相簿掃描；仍可在 XBlocker 的「媒體」頁檢視。</string>
+    <string name="hide_media_from_gallery_needs_permission">媒體儲存至 DCIM/X/。需授予「所有檔案存取權限」才能寫入 .nomedia 避免系統相簿掃描。</string>
+    <string name="media_hidden_album_permission_title">授權以隱藏相簿並讀取全部媒體</string>
+    <string name="media_hidden_album_permission_summary">需要「所有檔案存取權限」以寫入 DCIM/X/.nomedia 並在此檢視隱藏的媒體。</string>
+    <string name="media_gallery_hidden_applied">已寫入 .nomedia，系統相簿將不再掃描 DCIM/X/</string>
+    <string name="media_gallery_visible_applied">已移除 .nomedia，系統相簿將重新掃描 DCIM/X/</string>
+    <string name="media_storage_permission_required">需要授予「所有檔案存取權限」才能管理 .nomedia 與遷移媒體</string>
+    <string name="migrate_legacy_media">遷移舊目錄媒體</string>
+    <string name="migrate_legacy_media_summary">將 Download/X/ 中的已有媒體遷移至 DCIM/X/</string>
+    <string name="migrate_legacy_media_summary_count">將 Download/X/ 中的 %1$d 項（%2$s）遷移至 DCIM/X/</string>
+    <string name="media_migration_title">遷移已儲存媒體</string>
+    <string name="media_migration_summary">新版本媒體儲存位置已改為 /storage/emulated/0/DCIM/X/，是否將舊目錄 Download/X/ 中的檔案遷移至新位置？</string>
+    <string name="media_migration_summary_count">新版本媒體儲存位置已改為 /storage/emulated/0/DCIM/X/，偵測到舊目錄 Download/X/ 中有 %1$d 項（%2$s），是否立即遷移？</string>
+    <string name="media_migration_hidden_note">預設開啟隱藏相簿（寫入 .nomedia），不被系統相簿掃描，可隨時在設定中切換。</string>
+    <string name="media_migration_permission_note">遷移舊目錄檔案並寫入 .nomedia 需要授予「所有檔案存取權限」。</string>
+    <string name="media_migration_grant_and_start">授權並遷移</string>
+    <string name="media_migration_start">立即遷移</string>
+    <string name="media_migration_running">正在遷移 %1$d / %2$d…</string>
+    <string name="media_migration_done">已將 %1$d 個媒體遷移至 DCIM/X/</string>
+    <string name="media_migration_partial">已遷移 %1$d，略過 %2$d，失敗 %3$d</string>
+    <string name="media_migration_none">舊目錄 Download/X/ 中沒有需要遷移的檔案</string>
 </resources>

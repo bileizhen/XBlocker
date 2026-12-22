@@ -3,6 +3,7 @@ package io.github.xblocker.ui
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ThumbnailUtils
 import android.os.Build
 import android.util.LruCache
 import android.util.Size
@@ -89,6 +90,7 @@ import io.github.xblocker.data.SavedMediaGroup
 import io.github.xblocker.data.SavedMediaItem
 import io.github.xblocker.data.SavedMediaLibrary
 import io.github.xblocker.data.sharpAvatarUrl
+import io.github.xblocker.download.LegacyMediaSummary
 import io.github.xblocker.download.MediaDownloadHistory
 import io.github.xblocker.download.MediaDownloadLedger
 import kotlinx.coroutines.Dispatchers
@@ -110,11 +112,17 @@ import java.util.Date
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
-/** Saved downloads under Download/X, grouped by the per-user folder written by the batch downloader. */
+/** Saved downloads under DCIM/X, grouped by the per-user folder written by the batch downloader. */
 @Composable
 internal fun MediaScreen(
     folder: String?,
     onFolderChange: (String?) -> Unit,
+    refreshToken: Int = 0,
+    hideMediaFromGallery: Boolean = true,
+    hasAllFilesAccess: Boolean = false,
+    legacyMedia: LegacyMediaSummary? = null,
+    onGrantStorageAccess: () -> Unit = {},
+    onOpenMigration: () -> Unit = {},
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues,
 ) {
@@ -123,7 +131,7 @@ internal fun MediaScreen(
     var groups by remember { mutableStateOf<List<SavedMediaGroup>?>(null) }
     var users by remember { mutableStateOf<Map<String, MediaUser>>(emptyMap()) }
     var refresh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(refresh) {
+    LaunchedEffect(refresh, refreshToken) {
         withContext(Dispatchers.IO) {
             SavedMediaLibrary.groups(context) to MediaUserStore(context).all()
         }.let { (loadedGroups, loadedUsers) -> groups = loadedGroups; users = loadedUsers }
@@ -172,8 +180,20 @@ internal fun MediaScreen(
                     MediaGrid(selected, users, onBack = { onFolderChange(null) }, onRefresh = { refresh++ },
                         modifier = modifier, contentPadding = contentPadding)
                 } else {
-                    MediaGroupList(groups, users, onOpen = { onFolderChange(it) }, onHistory = { showHistory = true },
-                        onRefresh = { refresh++ }, modifier = modifier, contentPadding = contentPadding)
+                    MediaGroupList(
+                        groups = groups,
+                        users = users,
+                        hideMediaFromGallery = hideMediaFromGallery,
+                        hasAllFilesAccess = hasAllFilesAccess,
+                        legacyMedia = legacyMedia,
+                        onGrantStorageAccess = onGrantStorageAccess,
+                        onOpenMigration = onOpenMigration,
+                        onOpen = { onFolderChange(it) },
+                        onHistory = { showHistory = true },
+                        onRefresh = { refresh++ },
+                        modifier = modifier,
+                        contentPadding = contentPadding,
+                    )
                 }
             }
         }
@@ -185,6 +205,11 @@ internal fun MediaScreen(
 private fun MediaGroupList(
     groups: List<SavedMediaGroup>?,
     users: Map<String, MediaUser>,
+    hideMediaFromGallery: Boolean,
+    hasAllFilesAccess: Boolean,
+    legacyMedia: LegacyMediaSummary?,
+    onGrantStorageAccess: () -> Unit,
+    onOpenMigration: () -> Unit,
     onOpen: (String) -> Unit,
     onHistory: () -> Unit,
     onRefresh: () -> Unit,
@@ -288,6 +313,30 @@ private fun MediaGroupList(
                 }
             }
         }
+        if (hideMediaFromGallery && !hasAllFilesAccess && Build.VERSION.SDK_INT >= 30) item {
+            Card {
+                BasicComponent(
+                    title = resources.getString(R.string.media_hidden_album_permission_title),
+                    summary = resources.getString(R.string.media_hidden_album_permission_summary),
+                    onClick = onGrantStorageAccess,
+                    endActions = { Text("›", fontSize = 24.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) },
+                )
+            }
+        }
+        if (legacyMedia != null && legacyMedia.hasLegacy) item {
+            Card {
+                BasicComponent(
+                    title = resources.getString(R.string.migrate_legacy_media),
+                    summary = if (legacyMedia.fileCount > 0) {
+                        resources.getString(R.string.migrate_legacy_media_summary_count, legacyMedia.fileCount, formatBytes(legacyMedia.totalBytes))
+                    } else {
+                        resources.getString(R.string.migrate_legacy_media_summary)
+                    },
+                    onClick = onOpenMigration,
+                    endActions = { Text("›", fontSize = 24.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) },
+                )
+            }
+        }
         if (groups != null && groups.isEmpty()) item { MediaEmptyNotice() }
         if (groups != null) items(groups, key = { it.folder }) { group ->
             val user = users[group.folder]
@@ -380,8 +429,8 @@ private fun MediaGrid(
         scope.launch(Dispatchers.IO) {
             var failed = 0
             for (item in targets) {
-                val removed = runCatching { context.contentResolver.delete(item.uri, null, null) }.getOrDefault(0)
-                if (removed <= 0) { failed++; continue }
+                val removed = SavedMediaLibrary.deleteItem(context, item)
+                if (!removed) { failed++; continue }
                 // A deleted file must become downloadable again.
                 FILE_KEY.find(item.name)?.let { match ->
                     MediaDownloadLedger(context).forget(folder, "${match.groupValues[1]}_${match.groupValues[2]}")
@@ -495,8 +544,14 @@ private fun MediaTile(item: SavedMediaItem, selected: Boolean, selecting: Boolea
         if (value == null) {
             value = withContext(Dispatchers.IO) { runCatching {
                 if (Build.VERSION.SDK_INT >= 29) {
-                    context.contentResolver.loadThumbnail(item.uri, Size(320, 320), null)
-                        .also { ThumbCache.put(item.uri, it) }
+                    val local = item.file
+                    val thumb = if (local != null) {
+                        if (item.video) ThumbnailUtils.createVideoThumbnail(local, Size(320, 320), null)
+                        else ThumbnailUtils.createImageThumbnail(local, Size(320, 320), null)
+                    } else {
+                        context.contentResolver.loadThumbnail(item.uri, Size(320, 320), null)
+                    }
+                    thumb.also { ThumbCache.put(item.uri, it) }
                 } else null
             }.getOrNull() }
         }

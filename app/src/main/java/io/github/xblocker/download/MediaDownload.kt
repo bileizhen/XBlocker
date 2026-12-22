@@ -2,10 +2,12 @@ package io.github.xblocker.download
 
 import android.content.Context
 import android.os.Build
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import org.json.JSONArray
@@ -21,7 +23,7 @@ object MediaDownload {
     @Synchronized
     fun enqueue(context: Context, url: String, tweetId: String, mediaId: String, type: String, folder: String? = null,
                 batchId: String? = null): Result {
-        if (Build.VERSION.SDK_INT < 29) return Result(false, null, "Android 10 or later is required to save to Download/X without storage permission")
+        if (Build.VERSION.SDK_INT < 29) return Result(false, null, "Android 10 or later is required to save to DCIM/X without storage permission")
         return try {
             val kind = MediaDownloadPolicy.kind(type)
             MediaDownloadPolicy.validateUrl(url, kind)
@@ -92,23 +94,43 @@ object MediaDownload {
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun existingKeys(context: Context, folder: String): Set<String> = runCatching {
         if (folder.isEmpty()) return emptySet()
-        val path = MediaDownloadPolicy.relativePath(folder)
-        context.contentResolver.query(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-            arrayOf(android.provider.MediaStore.Downloads.DISPLAY_NAME),
-            "${android.provider.MediaStore.Downloads.RELATIVE_PATH}=?", arrayOf(path), null)?.use { cursor ->
-            val keys = mutableSetOf<String>()
-            val pattern = Regex("^X_(\\d{1,32})_(\\d{1,32})_")
-            while (cursor.moveToNext()) {
-                val name = cursor.getString(0) ?: continue
-                pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+        val keys = mutableSetOf<String>()
+        val pattern = Regex("^X_(\\d{1,32})_(\\d{1,32})_")
+        fun collectNames(names: Iterable<String>) {
+            for (name in names) pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+        }
+        if (MediaStorage.hasAllFilesAccess(context)) {
+            listOf(MediaStorage.folderDir(folder), MediaStorage.legacyFolderDir(folder)).forEach { dir ->
+                dir.listFiles()?.mapNotNull { it.takeIf { f -> f.isFile }?.name }?.let(::collectNames)
             }
-            keys
-        } ?: emptySet()
+        }
+        val dcimPath = MediaDownloadPolicy.relativePath(folder)
+        val legacyPath = MediaDownloadPolicy.legacyRelativePath(folder)
+        val queries = listOf(
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI to dcimPath,
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI to dcimPath,
+            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI to legacyPath,
+        )
+        for ((collection, path) in queries) {
+            runCatching {
+                context.contentResolver.query(collection,
+                    arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
+                    "${android.provider.MediaStore.MediaColumns.RELATIVE_PATH}=?", arrayOf(path), null)?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(0) ?: continue
+                        pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+                    }
+                }
+            }
+        }
+        keys
     }.getOrDefault(emptySet())
 
     private fun workRequest(url: String, tweetId: String, mediaId: String, type: String,
                             folder: String, batchId: String? = null) = OneTimeWorkRequestBuilder<MediaDownloadWorker>()
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
         .setInputData(workDataOf("url" to url, "tweetId" to tweetId, "mediaId" to mediaId,
             "type" to type, "folder" to folder, "batchId" to batchId))
         .addTag("xblocker-media-download")

@@ -6,17 +6,24 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import org.json.JSONObject
+import java.io.FileNotFoundException
 
 /** Configuration, diagnostics and user-initiated media downloads. Restricted to X's UID and our own UID. */
 class ModuleProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
-    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-        val ctx = requireNotNull(context)
+
+    private fun requireAuthorizedCaller(ctx: android.content.Context) {
         val uid = Binder.getCallingUid()
         val packages = ctx.packageManager.getPackagesForUid(uid).orEmpty()
         if (uid != Process.myUid() && "com.twitter.android" !in packages) throw SecurityException("Caller not in module scope")
+    }
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val ctx = requireNotNull(context)
+        requireAuthorizedCaller(ctx)
         val repository = Repository(ctx)
         fun registerUser(request: Bundle, folder: String) {
             if (folder.isEmpty()) return
@@ -25,6 +32,81 @@ class ModuleProvider : ContentProvider() {
                 request.getString("userAvatar"))
         }
         return when (method) {
+            "prepareMediaDownload" -> {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    val request = requireNotNull(extras)
+                    val folder = request.getString("folder")?.take(64)
+                    if (!folder.isNullOrEmpty() && !request.getString("userHandle").isNullOrEmpty()) {
+                        registerUser(request, folder)
+                    }
+                    val history = io.github.xblocker.download.MediaDownloadHistory(ctx)
+                    val batchId = folder?.takeIf { it.isNotEmpty() }?.let {
+                        history.start(it, request.getString("userName"), request.getString("userHandle"),
+                            request.getString("userAvatar"))
+                    }
+                    val entry = try {
+                        io.github.xblocker.download.MediaStagingStore.prepare(
+                            ctx,
+                            request.getString("url").orEmpty(),
+                            request.getString("tweetId").orEmpty(),
+                            request.getString("mediaId").orEmpty(),
+                            request.getString("type").orEmpty(),
+                            folder,
+                            batchId,
+                        )
+                    } catch (e: Exception) {
+                        if (batchId != null) history.remove(batchId)
+                        return Bundle().apply {
+                            putBoolean("ready", false)
+                            putString("message", e.message ?: "Invalid media request")
+                        }
+                    }
+                    if (batchId != null) history.setTotal(batchId, 1)
+                    Bundle().apply {
+                        putBoolean("ready", true)
+                        putString("token", entry.token)
+                        putString("destination", entry.destination)
+                        putString("stagingUri", "content://io.github.bileizhen.xblocker.bridge/staging/${entry.token}")
+                    }
+                } finally { Binder.restoreCallingIdentity(identity) }
+            }
+            "commitMediaDownload" -> {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    val request = requireNotNull(extras)
+                    val token = request.getString("token").orEmpty()
+                    val mime = request.getString("mime").orEmpty()
+                    val quiet = request.getBoolean("quiet", false)
+                    val summaryCount = request.getInt("summaryCount", 1)
+                    val saved = io.github.xblocker.download.MediaStagingStore.commit(ctx, token, mime, quiet, summaryCount)
+                    Bundle().apply {
+                        putBoolean("saved", true)
+                        putString("uri", saved.uri.toString())
+                        putString("filename", saved.filename)
+                        putString("destination", saved.destination)
+                        putLong("bytes", saved.bytes)
+                    }
+                } catch (e: Exception) {
+                    Bundle().apply {
+                        putBoolean("saved", false)
+                        putString("message", e.message ?: "Could not save media")
+                    }
+                } finally { Binder.restoreCallingIdentity(identity) }
+            }
+            "abortMediaDownload" -> {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    val request = requireNotNull(extras)
+                    io.github.xblocker.download.MediaStagingStore.abort(
+                        ctx,
+                        request.getString("token").orEmpty(),
+                        rateLimited = request.getBoolean("rateLimited", false),
+                        recordFailure = request.getBoolean("recordFailure", true),
+                    )
+                    Bundle.EMPTY
+                } finally { Binder.restoreCallingIdentity(identity) }
+            }
             "downloadMedia" -> {
                 val identity = Binder.clearCallingIdentity()
                 try {
@@ -77,6 +159,17 @@ class ModuleProvider : ContentProvider() {
                     putInt("skipped", result.skipped); putString("folder", result.folder)
                 }
             }
+            "savedMediaIds" -> {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    val ids = SavedMediaLibrary.savedMediaIds(ctx)
+                    val capped = if (ids.size > 15_000) ids.toList().takeLast(15_000) else ids
+                    Bundle().apply {
+                        putString("ids", capped.joinToString("\n"))
+                        putInt("count", capped.size)
+                    }
+                } finally { Binder.restoreCallingIdentity(identity) }
+            }
             "snapshot" -> Bundle().apply { putString("json", repository.snapshot()) }
             "report" -> {
                 val payload = extras?.getString("json").orEmpty()
@@ -105,6 +198,19 @@ class ModuleProvider : ContentProvider() {
                 Bundle.EMPTY
             }
             else -> throw IllegalArgumentException("Unknown bridge operation")
+        }
+    }
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val ctx = requireNotNull(context)
+        requireAuthorizedCaller(ctx)
+        if (mode != "w" && mode != "wt") throw FileNotFoundException("Unsupported mode")
+        val segments = uri.pathSegments
+        if (segments.size != 2 || segments[0] != "staging") throw FileNotFoundException("Unknown path")
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            io.github.xblocker.download.MediaStagingStore.openWrite(segments[1])
+        } finally {
+            Binder.restoreCallingIdentity(identity)
         }
     }
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null

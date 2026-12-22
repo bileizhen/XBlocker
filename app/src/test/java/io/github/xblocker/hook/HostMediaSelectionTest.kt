@@ -28,6 +28,11 @@ class HostMediaSelectionTest {
         assertEquals("post-photo", found.mediaId)
         assertEquals("https://pbs.twimg.com/media/Photo?format=jpg&name=orig", found.url)
         assertEquals("image", found.type)
+        assertEquals("post-photo", HostMediaSelection.mediaIdOf(image, schema()))
+        assertFalse(HostMediaSelection.isVideoModel(image, schema()))
+        val video = Video("v-123", image, listOf(VariantModel("video/mp4", 1000, "https://video.twimg.com/v.mp4")))
+        assertEquals("v-123", HostMediaSelection.mediaIdOf(video, schema()))
+        assertTrue(HostMediaSelection.isVideoModel(video, schema()))
     }
 
     @Test fun inheritedModelFieldsRetainTheirDeclaringOwner() {
@@ -95,6 +100,134 @@ class HostMediaSelectionTest {
         assertEquals(original, MediaModelSchema.fromJson(original.toJson()))
         val imageOnly = original.copy(models = original.models.filter { it.kind == "image" }, variants = emptyList())
         assertEquals(imageOnly, MediaModelSchema.fromJson(imageOnly.toJson()))
+    }
+
+    @Test fun findUserHandlesProfileAndMinimalUserWithDarkAvatarField() {
+        val profile = object {
+            override fun toString() = "ProfileUser(id=123456, screenName=alice_x, name=Alice, verifiedType=null, profileImageUrl=https://pbs.twimg.com/profile_images/1/a_normal.jpg, profileImageDarkUrl=https://pbs.twimg.com/profile_images/1/a_dark.jpg, isProtected=false)"
+        }
+        val minimal = object {
+            override fun toString() = "MinimalUser(id=7890, screenName=bob_x, name=Bob, profileImageUrl=https://pbs.twimg.com/profile_images/2/b_normal.jpg, profileImageDarkUrl=null, verifiedType=null)"
+        }
+        val u1 = HostMediaSelection.findUser(profile)!!
+        assertEquals("123456", u1.id)
+        assertEquals("alice_x", u1.handle)
+        assertEquals("Alice", u1.name)
+        assertEquals("https://pbs.twimg.com/profile_images/1/a_normal.jpg", u1.avatar)
+
+        val u2 = HostMediaSelection.findUser(minimal)!!
+        assertEquals("7890", u2.id)
+        assertEquals("bob_x", u2.handle)
+        assertEquals("Bob", u2.name)
+        assertEquals("https://pbs.twimg.com/profile_images/2/b_normal.jpg", u2.avatar)
+    }
+
+    @Test fun findUserSurvivesLargeMediaGalleryComponentAndMatchesQuotedPost() {
+        val quoter = com.x.media.FakeUser("111", "quoter_user", "Quoter")
+        val targetAuthor = com.x.media.FakeUser("222", "lxsxiaoling", "最深的幻想")
+        val targetPhoto = Image("2135402001290997760", "https://pbs.twimg.com/media/Target.jpg")
+        val targetMedia = HostMediaSelection.fromModel(targetPhoto, schema())!!
+
+        val quotedPost = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("2135402001290997760", listOf(targetPhoto), targetAuthor),
+        )
+        val contextual = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("2135402009999999999", emptyList(), quoter),
+            quotedPost = quotedPost,
+        )
+        val component = com.x.media.FakeGalleryComponent(
+            depA = com.x.media.buildHeavyDiTree(5),
+            depB = com.x.media.buildHeavyDiTree(5),
+            depC = com.x.media.buildHeavyDiTree(5),
+            stateFlow = kotlinx.coroutines.flow.FakeStateFlow(com.x.media.FakeGalleryState(contextual)),
+        )
+        val innerCallback: (Any?) -> Unit = { component.hashCode() }
+        val saveCallback: () -> Unit = { innerCallback(targetPhoto) }
+
+        val found = HostMediaSelection.findUser(saveCallback, targetPhoto, targetMedia)
+        assertNotNull("Expected author from MediaGalleryComponent StateFlow despite heavy DI fields", found)
+        assertEquals("222", found!!.id)
+        assertEquals("lxsxiaoling", found.handle)
+        assertEquals("最深的幻想", found.name)
+    }
+
+    @Test fun findUserSurvivesLargeVideoTabComponentAndMatchesActiveOrFeedVideo() {
+        val firstAuthor = com.x.media.FakeUser("111", "first_user", "First")
+        val activeAuthor = com.x.media.FakeUser("222", "kotomi0km", "空明kotomi")
+        val video1 = Video("1001", null, listOf(VariantModel("video/mp4", 1000, "https://video.twimg.com/1.mp4")), "9001")
+        val video2 = Video("2002", null, listOf(VariantModel("video/mp4", 1000, "https://video.twimg.com/2.mp4")), "9002")
+        val media2 = HostMediaSelection.fromModel(video2, schema())!!
+
+        val post1 = com.x.media.FakeContextualPost(com.x.media.FakeCanonicalPost("9001", listOf(video1), firstAuthor))
+        val post2 = com.x.media.FakeContextualPost(com.x.media.FakeCanonicalPost("9002", listOf(video2), activeAuthor))
+
+        // Active ProgressEvent path
+        val withActive = com.x.media.FakeVideoTabComponent(
+            depA = com.x.media.buildHeavyDiTree(5),
+            depB = com.x.media.buildHeavyDiTree(5),
+            depC = com.x.media.buildHeavyDiTree(5),
+            active = com.x.media.FakeProgressEvent(post2),
+            feedFlow = kotlinx.coroutines.flow.FakeStateFlow(listOf(post1, post2)),
+        )
+        val cb1: (Any?) -> Unit = { withActive.hashCode() }
+        assertEquals("kotomi0km", HostMediaSelection.findUser(cb1, video2, media2)?.handle)
+
+        // Feed list fallback path when active ProgressEvent is null (must match index 1, not index 0)
+        val feedOnly = com.x.media.FakeVideoTabComponent(
+            depA = com.x.media.buildHeavyDiTree(5),
+            depB = com.x.media.buildHeavyDiTree(5),
+            depC = com.x.media.buildHeavyDiTree(5),
+            active = null,
+            feedFlow = kotlinx.coroutines.flow.FakeStateFlow(listOf(post1, post2)),
+        )
+        val cb2: (Any?) -> Unit = { feedOnly.hashCode() }
+        assertEquals("kotomi0km", HostMediaSelection.findUser(cb2, video2, media2)?.handle)
+    }
+
+    @Test fun findUserDoesNotMisattributeFromMultiItemFeedWhenMediaDoesNotMatch() {
+        val authorA = com.x.media.FakeUser("111", "alice_x", "Alice")
+        val authorB = com.x.media.FakeUser("222", "bob_x", "Bob")
+        val photoA = Image("1001", "https://pbs.twimg.com/media/A.jpg")
+        val photoB = Image("1002", "https://pbs.twimg.com/media/B.jpg")
+        val unrelatedPhoto = Image("9999", "https://pbs.twimg.com/media/C.jpg")
+        val unrelatedMedia = HostMediaSelection.fromModel(unrelatedPhoto, schema())!!
+
+        val feed = listOf(
+            com.x.media.FakeCanonicalPost("1001", listOf(photoA), authorA),
+            com.x.media.FakeCanonicalPost("1002", listOf(photoB), authorB),
+        )
+        assertNull(HostMediaSelection.findUser(feed, unrelatedPhoto, unrelatedMedia))
+    }
+
+    @Test fun findPostContextReturnsAllMediaOfMatchedPostOnly() {
+        val quoter = com.x.media.FakeUser("111", "quoter_user", "Quoter")
+        val targetAuthor = com.x.media.FakeUser("222", "syunol_", "Syunol")
+        val outerPhoto = Image("9000", "https://pbs.twimg.com/media/Outer.jpg")
+        val photo1 = Image("2001", "https://pbs.twimg.com/media/One.jpg")
+        val photo2 = Image("2002", "https://pbs.twimg.com/media/Two.png")
+        val video3 = Video("2003", null, listOf(VariantModel("video/mp4", 2000, "https://video.twimg.com/three.mp4")), "8888")
+        val media2 = HostMediaSelection.fromModel(photo2, schema())!!
+
+        val quotedPost = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("8888", listOf(photo1, photo2, video3), targetAuthor),
+        )
+        val contextual = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("9999", listOf(outerPhoto), quoter),
+            quotedPost = quotedPost,
+        )
+        val component = com.x.media.FakeGalleryComponent(
+            depA = com.x.media.buildHeavyDiTree(4),
+            depB = com.x.media.buildHeavyDiTree(4),
+            depC = com.x.media.buildHeavyDiTree(4),
+            stateFlow = kotlinx.coroutines.flow.FakeStateFlow(com.x.media.FakeGalleryState(contextual)),
+        )
+        val innerCallback: (Any?) -> Unit = { component.hashCode() }
+        val saveCallback: () -> Unit = { innerCallback(photo2) }
+
+        val ctx = HostMediaSelection.findPostContext(saveCallback, photo2, media2, schema())
+        assertEquals("syunol_", ctx.user?.handle)
+        assertEquals(listOf("2001", "2002", "2003"), ctx.items.map { it.mediaId })
+        assertEquals(listOf("image", "image", "video"), ctx.items.map { it.type })
     }
 
     private fun schema(): MediaModelSchema = MediaModelSchema(

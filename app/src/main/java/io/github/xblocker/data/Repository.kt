@@ -119,6 +119,12 @@ class Repository(context: Context) {
     }
     fun autoUpdate(): Boolean = !BuildConfig.FPA_COMPAT && prefs.getBoolean("autoUpdate", true)
     fun setAutoUpdate(enabled: Boolean) { check(prefs.edit().putBoolean("autoUpdate", enabled).commit()); makeSharedPrefsReadable() }
+    /** Default true: write DCIM/X/.nomedia so system galleries do not scan saved media. */
+    fun hideMediaFromGallery(): Boolean = prefs.getBoolean("hideMediaFromGallery", true)
+    fun setHideMediaFromGallery(enabled: Boolean) { check(prefs.edit().putBoolean("hideMediaFromGallery", enabled).commit()); makeSharedPrefsReadable() }
+    /** Migration schema version already completed or dismissed by the user. */
+    fun mediaMigrationPromptVersion(): Int = prefs.getInt("mediaMigrationPromptVersion", 0)
+    fun setMediaMigrationPromptHandled(version: Int) { commitAndShare(prefs.edit().putInt("mediaMigrationPromptVersion", version)) }
     /** Update channel: 0 = stable only, 1 = include pre-releases. */
     fun updateChannel(): Int = prefs.getInt("updateChannel", 0).coerceIn(0, 1)
     fun setUpdateChannel(channel: Int) { check(prefs.edit().putInt("updateChannel", channel.coerceIn(0, 1)).commit()); makeSharedPrefsReadable() }

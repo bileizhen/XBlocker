@@ -32,6 +32,8 @@ internal fun LazyListScope.settingsItems(
     onSendLog: () -> Unit,
     onToggleFluidCloud: (Boolean) -> Unit,
     onToggleFocusNotification: (Boolean) -> Unit,
+    onToggleHideMediaFromGallery: (Boolean) -> Unit,
+    onOpenMediaMigration: () -> Unit,
 ) {
     if (io.github.xblocker.BuildConfig.FPA_COMPAT) item {
         Card {
@@ -136,6 +138,34 @@ internal fun LazyListScope.settingsItems(
                 checked = state.settings.preserveProfileReposts,
                 onCheckedChange = { value -> vm.update { it.copy(preserveProfileReposts = value) } },
             )
+        }
+    }
+    item {
+        Card {
+            SwitchPreference(
+                title = resources.getString(R.string.hide_media_from_gallery),
+                summary = resources.getString(
+                    if (state.hideMediaFromGallery && !state.hasAllFilesAccess && android.os.Build.VERSION.SDK_INT >= 30)
+                        R.string.hide_media_from_gallery_needs_permission
+                    else R.string.hide_media_from_gallery_summary,
+                ),
+                startAction = { SettingsIcon(Icons.Rounded.Wallpaper) },
+                checked = state.hideMediaFromGallery,
+                onCheckedChange = onToggleHideMediaFromGallery,
+            )
+            val legacy = state.legacyMedia
+            if (legacy != null && legacy.hasLegacy) {
+                ArrowPreference(
+                    title = resources.getString(R.string.migrate_legacy_media),
+                    summary = if (legacy.fileCount > 0) {
+                        resources.getString(R.string.migrate_legacy_media_summary_count, legacy.fileCount, formatBytes(legacy.totalBytes))
+                    } else {
+                        resources.getString(R.string.migrate_legacy_media_summary)
+                    },
+                    startAction = { SettingsIcon(Icons.Rounded.Save) },
+                    onClick = onOpenMediaMigration,
+                )
+            }
         }
     }
     item {

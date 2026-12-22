@@ -19,6 +19,9 @@ import io.github.xblocker.data.XposedServiceClient
 import io.github.xblocker.data.UpdateActivation
 import io.github.xblocker.data.UpdateActivationState
 import io.github.xblocker.data.UpdateActivationStore
+import io.github.xblocker.download.LegacyMediaSummary
+import io.github.xblocker.download.MediaStorage
+import io.github.xblocker.download.MigrationProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +50,12 @@ data class UiState(
     val launcherIconHidden: Boolean = false,
     val updateChannel: Int = 0,
     val activation: UpdateActivationState? = null,
+    val hideMediaFromGallery: Boolean = true,
+    val hasAllFilesAccess: Boolean = false,
+    val legacyMedia: LegacyMediaSummary? = null,
+    val migrationProgress: MigrationProgress? = null,
+    val showMigrationDialog: Boolean = false,
+    val mediaRefreshToken: Int = 0,
     val message: String = "",
 )
 
@@ -68,6 +77,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val scopePromptState = MutableStateFlow<ScopePrompt?>(null)
     val scopePrompt = scopePromptState.asStateFlow()
     @Volatile private var scopeChecked = false
+    @Volatile private var storageChecked = false
+    @Volatile private var pendingStorageAction: String? = null
+    @Volatile private var migrationRunning = false
     init {
         viewModelScope.launch { while (true) {
             refresh()
@@ -138,6 +150,144 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoUpdate(enabled: Boolean) {
         repo.setAutoUpdate(enabled)
         mutable.value = mutable.value.copy(autoUpdate = enabled)
+    }
+
+    /** Toggles DCIM/X/.nomedia hiding. Returns false when All Files Access must be granted first. */
+    fun setHideMediaFromGallery(enabled: Boolean): Boolean {
+        val app = getApplication<Application>()
+        if (!MediaStorage.hasAllFilesAccess(app)) {
+            pendingStorageAction = if (enabled) "hide" else "show"
+            return false
+        }
+        repo.setHideMediaFromGallery(enabled)
+        mutable.value = mutable.value.copy(hideMediaFromGallery = enabled, hasAllFilesAccess = true)
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { MediaStorage.syncGalleryVisibility(app, enabled) }
+            if (ok) {
+                message(context.getString(if (enabled) R.string.media_gallery_hidden_applied else R.string.media_gallery_visible_applied))
+                mutable.value = mutable.value.copy(mediaRefreshToken = mutable.value.mediaRefreshToken + 1)
+            } else {
+                message(context.getString(R.string.media_storage_permission_required))
+            }
+        }
+        return true
+    }
+
+    fun preparePermissionForMigration() {
+        pendingStorageAction = "migrate"
+    }
+
+    fun preparePermissionForHideSync() {
+        pendingStorageAction = if (mutable.value.hideMediaFromGallery) "hide" else "show"
+    }
+
+    fun openMigrationDialog() {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val granted = MediaStorage.hasAllFilesAccess(app)
+            val legacy = withContext(Dispatchers.IO) { MediaStorage.inspectLegacy(app) }
+            mutable.value = mutable.value.copy(hasAllFilesAccess = granted, legacyMedia = legacy, showMigrationDialog = true)
+        }
+    }
+
+    fun dismissMigrationDialog() {
+        if (migrationRunning) return
+        repo.setMediaMigrationPromptHandled(MEDIA_MIGRATION_VERSION)
+        mutable.value = mutable.value.copy(showMigrationDialog = false)
+    }
+
+    fun startMediaMigration() {
+        if (migrationRunning) return
+        val app = getApplication<Application>()
+        if (!MediaStorage.hasAllFilesAccess(app)) {
+            pendingStorageAction = "migrate"
+            return
+        }
+        migrationRunning = true
+        val hide = repo.hideMediaFromGallery()
+        mutable.value = mutable.value.copy(
+            showMigrationDialog = true,
+            migrationProgress = MigrationProgress(0, mutable.value.legacyMedia?.fileCount ?: 0, 0, 0, 0),
+        )
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    MediaStorage.migrateLegacyToDcim(app, hide) { progress ->
+                        mutable.value = mutable.value.copy(migrationProgress = progress)
+                    }
+                }
+            } finally {
+                migrationRunning = false
+            }
+            val remaining = withContext(Dispatchers.IO) { MediaStorage.inspectLegacy(app) }
+            if (result.failed == 0) repo.setMediaMigrationPromptHandled(MEDIA_MIGRATION_VERSION)
+            mutable.value = mutable.value.copy(
+                hasAllFilesAccess = MediaStorage.hasAllFilesAccess(app),
+                legacyMedia = remaining,
+                migrationProgress = null,
+                showMigrationDialog = false,
+                mediaRefreshToken = mutable.value.mediaRefreshToken + 1,
+            )
+            val msg = when {
+                result.total == 0 -> context.getString(R.string.media_migration_none)
+                result.failed > 0 -> context.getString(R.string.media_migration_partial, result.moved, result.skipped, result.failed)
+                else -> context.getString(R.string.media_migration_done, result.moved + result.skipped)
+            }
+            message(msg)
+        }
+    }
+
+    fun onStoragePermissionReturned() {
+        val app = getApplication<Application>()
+        val granted = MediaStorage.hasAllFilesAccess(app)
+        val pending = pendingStorageAction
+        pendingStorageAction = null
+        viewModelScope.launch {
+            val legacy = withContext(Dispatchers.IO) { MediaStorage.inspectLegacy(app) }
+            mutable.value = mutable.value.copy(
+                hasAllFilesAccess = granted,
+                legacyMedia = legacy,
+                mediaRefreshToken = mutable.value.mediaRefreshToken + 1,
+            )
+            if (!granted) {
+                if (pending != null) message(context.getString(R.string.media_storage_permission_required))
+                return@launch
+            }
+            when (pending) {
+                "hide" -> setHideMediaFromGallery(true)
+                "show" -> setHideMediaFromGallery(false)
+                "migrate" -> startMediaMigration()
+                else -> {
+                    val hide = repo.hideMediaFromGallery()
+                    withContext(Dispatchers.IO) {
+                        if (MediaStorage.rootDir().exists()) MediaStorage.syncGalleryVisibility(app, hide)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evaluateMediaStorage() {
+        if (storageChecked) return
+        storageChecked = true
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val granted = MediaStorage.hasAllFilesAccess(app)
+            val hide = repo.hideMediaFromGallery()
+            val legacy = withContext(Dispatchers.IO) {
+                if (granted && MediaStorage.rootDir().exists()) {
+                    MediaStorage.ensureNoMediaMarker(app, hide)
+                }
+                MediaStorage.inspectLegacy(app)
+            }
+            val shouldPrompt = repo.mediaMigrationPromptVersion() < MEDIA_MIGRATION_VERSION && legacy.hasLegacy
+            mutable.value = mutable.value.copy(
+                hideMediaFromGallery = hide,
+                hasAllFilesAccess = granted,
+                legacyMedia = legacy,
+                showMigrationDialog = mutable.value.showMigrationDialog || shouldPrompt,
+            )
+        }
     }
 
     fun setLauncherIconHidden(hidden: Boolean) {
@@ -231,12 +381,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 autoUpdate = repo.autoUpdate(),
                 activation = activationStore.read(),
                 updateChannel = repo.updateChannel(),
+                hideMediaFromGallery = repo.hideMediaFromGallery(),
+                hasAllFilesAccess = MediaStorage.hasAllFilesAccess(getApplication()),
                 history = (history.length() - 1 downTo 0).map { history.getJSONObject(it) })
         }
         mutable.value = next.copy(syncing = mutable.value.syncing, message = mutable.value.message,
             appearance = repo.appearance(), colorMode = repo.colorMode(),
             launcherIconHidden = LauncherIcon.isHidden(context))
-        if (next.ready) runCatching { evaluateScopePrompt() }
+        if (next.ready) {
+            runCatching { evaluateScopePrompt() }
+            runCatching { evaluateMediaStorage() }
+        }
     }
     fun update(change: (FilterSettings) -> FilterSettings) { viewModelScope.launch {
         withContext(Dispatchers.IO) { repo.save(change(repo.settings())) }; refresh()
@@ -302,5 +457,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         message(context.getString(R.string.saved_changes_take_effect_in_x_in))
         return true
+    }
+
+    private companion object {
+        const val MEDIA_MIGRATION_VERSION = 1
     }
 }
