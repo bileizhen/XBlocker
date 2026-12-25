@@ -28,7 +28,11 @@ import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
 
 /** Native adapters discovered from behavior and signatures, without a version allowlist. */
-internal class MediaDownloadHook(private val context: Context, private val loader: ClassLoader) {
+internal class MediaDownloadHook(
+    private val context: Context,
+    private val loader: ClassLoader,
+    private val profileIncludeReposts: () -> Boolean = { false },
+) {
     private val function1 = loader.loadClass("kotlin.jvm.functions.Function1")
     private val function0 = loader.loadClass("kotlin.jvm.functions.Function0")
     private val invoke1 = function1.getMethod("invoke", Any::class.java)
@@ -344,7 +348,7 @@ internal class MediaDownloadHook(private val context: Context, private val loade
         }
         targets.profile?.let { profile ->
             runCatching {
-                ProfileMediaHook(context, loader, profile, nativeIcon) {
+                ProfileMediaHook(context, loader, profile, nativeIcon, profileIncludeReposts) {
                     savedBadge?.scheduleRefresh(4_000L)
                     savedBadge?.scheduleRefresh(12_000L)
                     savedBadge?.scheduleRefresh(25_000L)

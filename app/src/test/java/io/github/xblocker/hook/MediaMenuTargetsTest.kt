@@ -31,7 +31,8 @@ class MediaMenuTargetsTest {
             "Lhost/Button;-><init>()V", "Lhost/Immutable;->p()V", "host.Operation", "name",
             "Lhost/Follow;->k()V", "Lhost/Render;->c()V", "Lhost/Empty;->a:Lhost/Empty;",
             "host.MenuItem", "Lhost/MenuItem;-><init>()V", "host.MenuModel", "Lhost/MenuRender;->j()V",
-            "Lhost/Icons;->download:Lhost/Icon;")
+            "Lhost/Icons;->download:Lhost/Icon;", "mediaQueryId1234",
+            "host.PostsOperation", "name", "postsQueryId5678")
         assertEquals(profile, ProfileMediaTargets.fromJson(profile.toJson()))
     }
     @Test fun immersiveTrayNeedsBothComposableAndRowList() {

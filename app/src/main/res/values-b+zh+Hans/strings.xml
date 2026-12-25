@@ -386,4 +386,6 @@
     <string name="media_migration_done">已将 %1$d 个媒体迁移到 DCIM/X/</string>
     <string name="media_migration_partial">已迁移 %1$d，跳过 %2$d，失败 %3$d</string>
     <string name="media_migration_none">旧目录 Download/X/ 中没有需要迁移的文件</string>
+    <string name="profile_download_include_reposts">主页下载包含转帖与引用帖</string>
+    <string name="profile_download_include_reposts_summary">默认关闭，仅保存贴主自己发布的媒体（覆盖「媒体」与「帖子」页）。开启后也会保存「帖子」页中转帖与引用帖里的媒体到当前主页目录。</string>
 </resources>

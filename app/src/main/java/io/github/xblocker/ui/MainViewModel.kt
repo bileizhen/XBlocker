@@ -51,6 +51,7 @@ data class UiState(
     val updateChannel: Int = 0,
     val activation: UpdateActivationState? = null,
     val hideMediaFromGallery: Boolean = true,
+    val profileDownloadIncludeReposts: Boolean = false,
     val hasAllFilesAccess: Boolean = false,
     val legacyMedia: LegacyMediaSummary? = null,
     val migrationProgress: MigrationProgress? = null,
@@ -150,6 +151,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoUpdate(enabled: Boolean) {
         repo.setAutoUpdate(enabled)
         mutable.value = mutable.value.copy(autoUpdate = enabled)
+    }
+
+    fun setProfileDownloadIncludeReposts(enabled: Boolean) {
+        repo.setProfileDownloadIncludeReposts(enabled)
+        mutable.value = mutable.value.copy(profileDownloadIncludeReposts = enabled)
     }
 
     /** Toggles DCIM/X/.nomedia hiding. Returns false when All Files Access must be granted first. */
@@ -382,6 +388,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 activation = activationStore.read(),
                 updateChannel = repo.updateChannel(),
                 hideMediaFromGallery = repo.hideMediaFromGallery(),
+                profileDownloadIncludeReposts = repo.profileDownloadIncludeReposts(),
                 hasAllFilesAccess = MediaStorage.hasAllFilesAccess(getApplication()),
                 history = (history.length() - 1 downTo 0).map { history.getJSONObject(it) })
         }

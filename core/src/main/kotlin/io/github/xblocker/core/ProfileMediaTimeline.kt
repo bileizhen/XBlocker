@@ -23,11 +23,19 @@ data class ProfileMediaPage(
     val entryCount: Int,
     val tweetCount: Int,
     val skipped: Int,
+    val tweetIds: Set<String> = emptySet(),
+)
+
+/** Controls whether profile timeline parsing stays on the owner's original posts or also walks reposts and quotes. */
+data class ProfileMediaParseOptions(
+    val ownerUserId: String? = null,
+    val includeRepostsAndQuotes: Boolean = false,
 )
 
 /** Deduplicates pages and enforces the run-wide caps. Pure state so it can be unit tested. */
 class ProfileMediaRun(private val maxPages: Int = 200, private val maxMedia: Int = 5_000) {
     private val seen = HashSet<String>()
+    private val sourceTweets = HashSet<String>()
     var pages = 0; private set
     var accepted = 0; private set
     var duplicates = 0; private set
@@ -35,6 +43,7 @@ class ProfileMediaRun(private val maxPages: Int = 200, private val maxMedia: Int
     var capped = false; private set
     var done = false; private set
     var cursor: String? = null; private set
+    var emptyTweetPages = 0; private set
 
     fun accept(page: ProfileMediaPage): List<ProfileMediaItem> {
         if (done) return emptyList()
@@ -48,6 +57,11 @@ class ProfileMediaRun(private val maxPages: Int = 200, private val maxMedia: Int
             fresh += item
             accepted++
         }
+        var newTweets = 0
+        for (tweetId in page.tweetIds) {
+            if (sourceTweets.add(tweetId)) newTweets++
+        }
+        emptyTweetPages = if (newTweets == 0 && fresh.isEmpty()) emptyTweetPages + 1 else 0
         cursor = page.nextCursor
         if (page.terminated || page.nextCursor.isNullOrBlank()) done = true
         if (pages >= maxPages) { capped = true; done = true }
@@ -55,13 +69,23 @@ class ProfileMediaRun(private val maxPages: Int = 200, private val maxMedia: Int
         return fresh
     }
 
+    /** Moves pagination to another profile timeline (e.g. Posts after Media) while keeping cross-source media deduplication. */
+    fun nextSource(): Boolean {
+        if (capped || pages >= maxPages || accepted >= maxMedia) return false
+        sourceTweets.clear()
+        emptyTweetPages = 0
+        cursor = null
+        done = false
+        return true
+    }
+
     fun finish() { done = true }
 }
 
 /**
- * Shape-tolerant parser for the JSON returned by UserProfileMediaTimelineQuery. It only walks
- * timeline instructions; quoted/reposted subtrees are deliberately not followed because the media
- * tab represents the profile's own posts.
+ * Shape-tolerant parser for profile timeline JSON returned by UserProfileMediaTimelineQuery and
+ * UserWithProfileTweetsQueryV2. By default only the profile owner's own posts are parsed; reposts
+ * and quoted subtrees are walked only when explicitly requested, and promoted entries are always skipped.
  */
 object ProfileMediaParser {
     const val MAX_CHARS = 8 * 1024 * 1024
@@ -70,12 +94,16 @@ object ProfileMediaParser {
     private val mediaIdPattern = Regex("[A-Za-z0-9_-]{1,80}")
     private val photoFormats = setOf("jpg", "jpeg", "png", "webp", "gif")
 
-    fun parse(json: String, requestedCursor: String? = null): ProfileMediaPage {
+    fun parse(
+        json: String,
+        requestedCursor: String? = null,
+        options: ProfileMediaParseOptions = ProfileMediaParseOptions(),
+    ): ProfileMediaPage {
         if (json.length > MAX_CHARS) return failed()
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return failed()
         if (root.has("errors") && !root.has("data")) return failed()
         val instructions = findInstructions(root) ?: return failed()
-        val state = PageState(requestedCursor)
+        val state = PageState(options)
         for (i in 0 until instructions.length()) {
             val instruction = instructions.optJSONObject(i) ?: continue
             state.visitInstruction(instruction, 0)
@@ -89,6 +117,7 @@ object ProfileMediaParser {
             entryCount = state.entryCount,
             tweetCount = state.tweetCount,
             skipped = state.skipped,
+            tweetIds = state.tweetIds,
         )
     }
 
@@ -99,7 +128,7 @@ object ProfileMediaParser {
         val results = listOfNotNull(data?.optJSONObject("user_result"), data?.optJSONObject("user"))
         for (resultHolder in results) {
             val result = resultHolder.optJSONObject("result") ?: resultHolder
-            for (containerKey in listOf("timeline_response", "media_timeline_v2", "timeline_v2")) {
+            for (containerKey in listOf("timeline_response", "profile_timeline_v2", "media_timeline_v2", "timeline_v2")) {
                 val timeline = result.optJSONObject(containerKey)?.optJSONObject("timeline") ?: continue
                 timeline.optJSONArray("instructions")?.let { return it }
             }
@@ -129,12 +158,14 @@ object ProfileMediaParser {
     private fun looksLikeInstruction(value: JSONObject?): Boolean {
         if (value == null) return false
         val type = value.optString("__typename").ifEmpty { value.optString("type") }
-        return type.startsWith("Timeline") || value.has("entries") || value.has("entry")
+        return type.startsWith("Timeline") || value.has("entries") || value.has("entry") ||
+            value.has("module_items") || value.has("moduleItems")
     }
 
-    private class PageState(private val requestedCursor: String?) {
+    private class PageState(private val options: ProfileMediaParseOptions) {
         val items = ArrayList<ProfileMediaItem>()
         val seen = HashSet<String>()
+        val tweetIds = LinkedHashSet<String>()
         var bottomCursor: String? = null
         var terminated = false
         var entryCount = 0
@@ -150,36 +181,45 @@ object ProfileMediaParser {
             }
             instruction.optJSONArray("entries")?.let { entries -> for (i in 0 until entries.length()) entries.optJSONObject(i)?.let { visitEntry(it) } }
             instruction.optJSONObject("entry")?.let { visitEntry(it) }
-            instruction.optJSONArray("module_items")?.let { modules -> for (i in 0 until modules.length()) modules.optJSONObject(i)?.let { visitModuleItem(it) } }
+            (instruction.optJSONArray("module_items") ?: instruction.optJSONArray("moduleItems"))?.let { modules ->
+                for (i in 0 until modules.length()) modules.optJSONObject(i)?.let { visitModuleItem(it) }
+            }
         }
 
         private fun visitEntry(entry: JSONObject) {
             entryCount++
             val entryId = entry.optString("entry_id").ifEmpty { entry.optString("entryId") }
             val content = entry.optJSONObject("content") ?: entry.optJSONObject("item") ?: entry
+            val innerContent = content.optJSONObject("itemContent") ?: content.optJSONObject("content")
             if (visitCursor(content, entryId)) return
+            if (innerContent != null && visitCursor(innerContent, entryId)) return
+            if (isPromotedEntry(entryId, entry, content, innerContent)) return
             content.optJSONArray("items")?.let { moduleItems ->
                 for (i in 0 until moduleItems.length()) {
                     val moduleItem = moduleItems.optJSONObject(i) ?: continue
-                    visitModuleItem(moduleItem.optJSONObject("item") ?: moduleItem)
+                    val moduleEntryId = moduleItem.optString("entry_id").ifEmpty { moduleItem.optString("entryId") }
+                    visitModuleItem(moduleItem.optJSONObject("item") ?: moduleItem, moduleEntryId)
                 }
                 return
             }
-            visitItem(content.optJSONObject("itemContent") ?: content.optJSONObject("content") ?: content)
+            visitItem(innerContent ?: content, content)
         }
 
-        private fun visitModuleItem(item: JSONObject) {
+        private fun visitModuleItem(item: JSONObject, parentEntryId: String? = null) {
+            val entryId = item.optString("entry_id").ifEmpty { item.optString("entryId") }
+                .ifEmpty { parentEntryId.orEmpty() }
             val inner = item.optJSONObject("item") ?: item
             val content = inner.optJSONObject("itemContent") ?: inner.optJSONObject("content") ?: inner
-            if (visitCursor(content, inner.optString("entry_id"))) return
-            visitItem(content)
+            if (visitCursor(inner, entryId) || visitCursor(content, entryId)) return
+            if (isPromotedEntry(entryId, item, inner, content)) return
+            visitItem(content, inner)
         }
 
         private fun visitCursor(content: JSONObject, entryId: String?): Boolean {
             val cursorType = content.optString("cursor_type").ifEmpty { content.optString("cursorType") }
             val value = content.optString("value")
             val isCursor = type(content).endsWith("TimelineCursor") || cursorType.isNotEmpty() ||
-                entryId?.startsWith("cursor-") == true
+                (entryId?.startsWith("cursor-") == true && value.isNotEmpty())
             if (!isCursor) return false
             if (cursorType.equals("Bottom", true) || entryId?.startsWith("cursor-bottom") == true) {
                 if (value.isNotEmpty()) bottomCursor = value
@@ -187,29 +227,112 @@ object ProfileMediaParser {
             return true
         }
 
-        private fun visitItem(content: JSONObject) {
-            val tweetResults = content.optJSONObject("tweet_results") ?: content.optJSONObject("tweetResult") ?: return
-            visitTweet(tweetResults)
+        private fun isPromotedEntry(entryId: String, vararg nodes: JSONObject?): Boolean {
+            if (entryId.startsWith("promoted-", ignoreCase = true)) return true
+            for (node in nodes) {
+                if (node == null) continue
+                if (type(node) == "TimelineRtbImageAd") return true
+                if (node.optJSONObject("promoted_metadata") != null ||
+                    node.optJSONObject("promotedMetadata") != null ||
+                    node.optJSONObject("tweetPromotedMetadata") != null ||
+                    node.optJSONObject("rtb_promoted_metadata") != null) return true
+            }
+            return false
         }
 
-        private fun visitTweet(tweetResults: JSONObject) {
-            var result = tweetResults.optJSONObject("result") ?: tweetResults.optJSONObject("tweet") ?: return
+        private fun hasRepostSocialContext(vararg contexts: JSONObject?): Boolean {
+            for (context in contexts) {
+                if (context == null) continue
+                for (key in listOf("social_context", "socialContext")) {
+                    val social = context.optJSONObject(key) ?: continue
+                    val general = social.optJSONObject("generalContext")
+                        ?: social.optJSONObject("general_context") ?: social
+                    if (general.optString("context_type").equals("Retweet", true) ||
+                        general.optString("contextType").equals("Retweet", true)) return true
+                }
+            }
+            return false
+        }
+
+        private fun authorIdOf(result: JSONObject, legacy: JSONObject?): String {
+            val core = result.optJSONObject("core")
+            val userResults = core?.optJSONObject("user_results") ?: core?.optJSONObject("user_result")
+            val user = userResults?.optJSONObject("result")
+            return user?.optString("rest_id").orEmpty()
+                .ifEmpty { userResults?.optString("rest_id").orEmpty() }
+                .ifEmpty { legacy?.optString("user_id_str").orEmpty() }
+        }
+
+        private fun visitItem(content: JSONObject, outerContext: JSONObject?) {
+            val tweetResults = content.optJSONObject("tweet_results") ?: content.optJSONObject("tweetResult") ?: return
+            visitTweet(tweetResults, hasRepostSocialContext(content, outerContext), 0)
+        }
+
+        private fun visitTweet(tweetResults: JSONObject, isSocialRepost: Boolean, depth: Int) {
+            if (depth > 2) return
+            var result = tweetResults.optJSONObject("result") ?: tweetResults.optJSONObject("tweet")
+                ?: tweetResults.takeIf { it.has("rest_id") || it.has("id_str") || it.has("media_entities") || it.has("legacy") }
+                ?: return
             if (type(result) == "TweetWithVisibilityResults") result = result.optJSONObject("tweet") ?: return
             if (type(result) in setOf("TweetTombstone", "TweetUnavailable", "TweetPreviewDisplay")) return
-            tweetCount++
-            val tweetId = result.optString("rest_id").ifEmpty { result.optString("id_str").ifEmpty { result.optString("id") } }
             val legacy = result.optJSONObject("legacy")
+            if (result.optJSONObject("promoted_content") != null ||
+                legacy?.optJSONObject("promoted_content") != null) return
+            val tweetId = result.optString("rest_id").ifEmpty { result.optString("id_str").ifEmpty { result.optString("id") } }
+            if (depth == 0) {
+                tweetCount++
+                if (tweetId.isNotEmpty()) tweetIds += tweetId
+            }
+            val repostedResults = legacy?.optJSONObject("repostedStatusResults")
+                ?: legacy?.optJSONObject("retweeted_status_results")
+                ?: legacy?.optJSONObject("retweeted_status_result")
+                ?: result.optJSONObject("repostedStatusResults")
+                ?: result.optJSONObject("retweeted_status_results")
+                ?: result.optJSONObject("retweeted_status_result")
+            val legacyReposted = legacy?.optJSONObject("retweeted_status")
+            val isRepost = repostedResults != null || legacyReposted != null || isSocialRepost
+            if (isRepost) {
+                if (!options.includeRepostsAndQuotes) return
+                if (repostedResults != null) {
+                    visitTweet(repostedResults, isSocialRepost = false, depth = depth + 1)
+                    return
+                }
+                if (legacyReposted != null) {
+                    visitTweet(legacyReposted, isSocialRepost = false, depth = depth + 1)
+                    return
+                }
+            }
+            if (depth == 0 && !options.includeRepostsAndQuotes && !options.ownerUserId.isNullOrEmpty()) {
+                val authorId = authorIdOf(result, legacy)
+                if (authorId.isNotEmpty() && authorId != options.ownerUserId) return
+            }
             val mediaArray = result.optJSONArray("media_entities") ?: result.optJSONArray("media_entities2")
                 ?: legacy?.optJSONObject("extended_entities")?.optJSONArray("media")
                 ?: legacy?.optJSONObject("entities")?.optJSONArray("media")
-            if (mediaArray == null) return
-            for (i in 0 until mediaArray.length()) {
-                val entity = mediaArray.optJSONObject(i) ?: continue
-                addMedia(entity, tweetId)
+            if (mediaArray != null) {
+                for (i in 0 until mediaArray.length()) {
+                    val entity = mediaArray.optJSONObject(i) ?: continue
+                    addMedia(entity, tweetId)
+                }
+            }
+            val coverMedia = result.optJSONObject("article")
+                ?.optJSONObject("article_results")
+                ?.optJSONObject("result")
+                ?.optJSONObject("cover_media_results")
+            if (coverMedia != null) {
+                addMedia(JSONObject().put("media_results", coverMedia), tweetId, optional = true)
+            }
+            if (options.includeRepostsAndQuotes && depth < 2) {
+                val quotedResults = result.optJSONObject("quotedPostResults")
+                    ?: result.optJSONObject("quoted_tweet_results")
+                    ?: result.optJSONObject("quoted_status_result")
+                if (quotedResults != null) {
+                    visitTweet(quotedResults, isSocialRepost = false, depth = depth + 1)
+                }
             }
         }
 
-        private fun addMedia(entity: JSONObject, tweetId: String) {
+        private fun addMedia(entity: JSONObject, tweetId: String, optional: Boolean = false) {
             val graphQl = entity.has("media_results") || entity.has("media_info")
             val media = resolveMedia(entity) ?: entity
             val info = media.optJSONObject("media_info")
@@ -219,7 +342,7 @@ object ProfileMediaParser {
             val availability = media.optJSONObject("media_availability_v2")
             val status = availability?.optString("status").orEmpty()
             if (status.isNotEmpty() && !status.equals("Available", true) && !status.equals("None", true)) {
-                skipped++
+                if (!optional) skipped++
                 return
             }
             val allowDownload = media.optJSONObject("allow_download_status")?.optBoolean("allow_download", true) ?: true
@@ -231,7 +354,7 @@ object ProfileMediaParser {
             }
             val url = resolved.first
             if (url == null) {
-                skipped++
+                if (!optional) skipped++
                 return
             }
             val mediaId = mediaIdRaw.takeIf { mediaIdPattern.matches(it) } ?: hash(url)

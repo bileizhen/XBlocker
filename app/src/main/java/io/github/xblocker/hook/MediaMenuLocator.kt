@@ -37,12 +37,22 @@ internal data class ProfileMediaTargets(
     val menuRenderer: String? = null,
     // X's own download icon (shared with the media menus), used for the two menu entries.
     val menuIcon: String? = null,
+    // Persisted GraphQL query ID for UserProfileMediaTimelineQuery (avoids constructor assumptions).
+    val operationQueryId: String? = null,
+    // Hosted Posts-tab operation (UserWithProfileTweetsQueryV2) used alongside Media tab so posts
+    // missing from media_timeline_v2 (and optional reposts/quotes) are also collected.
+    val postsOperation: String? = null,
+    val postsOperationName: String? = null,
+    val postsQueryId: String? = null,
 ) {
     fun toJson() = JSONObject().put("rows", JSONArray(rows)).put("button", button).put("buttonConstructor", buttonConstructor)
         .put("immutableList", immutableList).put("operation", operation).put("operationName", operationName)
         .put("follow", follow).put("renderer", renderer).put("emptyModifier", emptyModifier)
         .put("menuItem", menuItem).put("menuItemConstructor", menuItemConstructor)
         .put("menuModel", menuModel).put("menuRenderer", menuRenderer).put("menuIcon", menuIcon)
+        .put("operationQueryId", operationQueryId)
+        .put("postsOperation", postsOperation).put("postsOperationName", postsOperationName)
+        .put("postsQueryId", postsQueryId)
     fun validate(loader: ClassLoader) {
         rows.forEach { DexMethod(it).getMethodInstance(loader) }
         DexMethod(buttonConstructor).getConstructorInstance(loader)
@@ -56,6 +66,9 @@ internal data class ProfileMediaTargets(
         menuModel?.let { loader.loadClass(it) }
         menuRenderer?.let { DexMethod(it).getMethodInstance(loader) }
         menuIcon?.let { DexField(it).getFieldInstance(loader) }
+        if (postsOperation != null && postsOperationName != null) {
+            loader.loadClass(postsOperation).getMethod(postsOperationName)
+        }
     }
     companion object {
         fun fromJson(j: JSONObject): ProfileMediaTargets? = runCatching {
@@ -64,7 +77,8 @@ internal data class ProfileMediaTargets(
             val rows = j.getJSONArray("rows").let { a -> List(a.length()) { a.getString(it) } }
             ProfileMediaTargets(rows, s("button"), s("buttonConstructor"), s("immutableList"),
                 s("operation"), s("operationName"), o("follow"), o("renderer"), o("emptyModifier"),
-                o("menuItem"), o("menuItemConstructor"), o("menuModel"), o("menuRenderer"), o("menuIcon"))
+                o("menuItem"), o("menuItemConstructor"), o("menuModel"), o("menuRenderer"), o("menuIcon"),
+                o("operationQueryId"), o("postsOperation"), o("postsOperationName"), o("postsQueryId"))
         }.getOrNull()
     }
 }
@@ -168,7 +182,7 @@ internal data class MediaMenuResolution(val targets: MediaMenuTargets?, val repo
 
 /** Discovers behavior and shapes, not obfuscated names or a host-version allowlist. */
 internal object MediaMenuLocator {
-    private const val SCHEMA = 15
+    private const val SCHEMA = 16
     private const val PREFS = "xblocker_media_dexkit"
     private const val COMPOSER = "androidx.compose.runtime.Composer"
     private const val MODIFIER = "androidx.compose.ui.Modifier"
@@ -433,10 +447,28 @@ internal object MediaMenuLocator {
             ?.filter { it.isConstructor && it.paramCount == 3 && it.paramTypeNames.getOrNull(1) == "java.lang.String" }
             ?.singleOrNull()
         val profileImmutable = immutable ?: methods(listOf("java.lang.Iterable"), profileImmutableType).unique()
+        val queryIdPattern = Regex("[A-Za-z0-9_-]{8,64}")
+        fun extractOperationQueryId(nameMethod: MethodData?, operationName: String): String? {
+            val target = nameMethod ?: return null
+            return target.declaredClass?.methods.orEmpty()
+                .filter {
+                    !it.isConstructor && !Modifier.isStatic(it.modifiers) &&
+                        it.paramCount == 0 && it.returnTypeName == "java.lang.String" &&
+                        it.name != target.name && it.name != "toString"
+                }
+                .flatMap { it.usingStrings }
+                .firstOrNull { queryIdPattern.matches(it) && it != operationName }
+        }
         val profileOperation = bridges.flatMap { bridge -> bridge.findMethod { matcher {
             name = "name"; paramCount = 0; returnType = "java.lang.String"
             usingStrings(listOf("UserProfileMediaTimelineQuery"), StringMatchType.Equals)
         } } }.distinctBy { it.descriptor }.singleOrNull()
+        val profileOperationQueryId = extractOperationQueryId(profileOperation, "UserProfileMediaTimelineQuery")
+        val profilePostsOperation = bridges.flatMap { bridge -> bridge.findMethod { matcher {
+            name = "name"; paramCount = 0; returnType = "java.lang.String"
+            usingStrings(listOf("UserWithProfileTweetsQueryV2"), StringMatchType.Equals)
+        } } }.distinctBy { it.descriptor }.singleOrNull()
+        val profilePostsQueryId = extractOperationQueryId(profilePostsOperation, "UserWithProfileTweetsQueryV2")
         val profileRows = listOfNotNull(profileListRow?.descriptor, profileRow?.descriptor).distinct()
         // The follow/subscribe composable renders after the phone pill row; the pill renderer is
         // the only static (ProfilePrimaryActionButton, Function1, Modifier, Composer, int) method.
@@ -492,7 +524,9 @@ internal object MediaMenuLocator {
                 profileOperation.declaredClassName, profileOperation.name,
                 profileFollow?.descriptor, profileRenderer?.descriptor, profileEmptyModifier?.descriptor,
                 profileAction?.declaredClassName, profileMenuItemCtor?.descriptor,
-                profileMenuModel, profileMenuRenderer?.descriptor, downloadIcon)
+                profileMenuModel, profileMenuRenderer?.descriptor, downloadIcon,
+                profileOperationQueryId, profilePostsOperation?.declaredClassName,
+                profilePostsOperation?.name, profilePostsQueryId)
         } else null
         return MediaMenuTargets(models, videos, photoSheet, popup, render?.descriptor, ctor?.descriptor, id, immutable, iconCtor, row, enums, legacyRows, downloadIcon, trays, rows, profile, mediaMenuEnum, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaTrayActionCtor, mediaCardRenderer, drawWithContent, drawContent, mutableIntStateCtor)
     }

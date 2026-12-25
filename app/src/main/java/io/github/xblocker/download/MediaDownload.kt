@@ -58,8 +58,11 @@ object MediaDownload {
         val array = runCatching { JSONArray(itemsJson) }.getOrDefault(JSONArray())
         val manager = WorkManager.getInstance(context.applicationContext)
         val ledger = MediaDownloadLedger(context)
-        // Already saved in this folder (ledger plus existing files, which predate the ledger).
-        val known = ledger.keys(safeFolder).apply { addAll(existingKeys(context, safeFolder)) }
+        // Already saved in this folder (ledger plus existing files, which predate the ledger or
+        // were saved individually from the media viewer with tweetId == mediaId).
+        val existing = existingKeys(context, safeFolder)
+        val known = ledger.keys(safeFolder).apply { addAll(existing.first) }
+        val knownMediaIds = existing.second
         val saved = mutableListOf<String>()
         var queued = 0
         var rejected = 0
@@ -76,15 +79,19 @@ object MediaDownload {
                     MediaDownloadPolicy.validateId(item.optString("mediaId")))
             }.getOrNull() ?: run { rejected++; continue }
             val key = ledger.key(parsed[2], parsed[3])
-            // Check the saved-media ledger before touching WorkManager, otherwise every repeat
-            // run enqueues the same files again even though it reports them as skipped.
-            if (key in known) { skipped++; continue }
+            // Check the saved-media ledger and existing files before touching WorkManager,
+            // otherwise repeat runs enqueue the same files again even though they report skipped.
+            if (key in known || parsed[3] in knownMediaIds) {
+                saved += key
+                skipped++
+                continue
+            }
             val accepted = runCatching {
                 val request = workRequest(parsed[1], parsed[2], parsed[3], parsed[0], safeFolder, batchId)
                 manager.enqueueUniqueWork(workName(parsed[1], parsed[2], parsed[3], safeFolder),
                     ExistingWorkPolicy.KEEP, request)
             }.isSuccess
-            if (accepted) { queued++; saved += key } else rejected++
+            if (accepted) { queued++; saved += key; knownMediaIds += parsed[3] } else rejected++
         }
         ledger.record(safeFolder, known + saved)
         return BatchResult(queued, rejected, skipped, safeFolder)
@@ -92,12 +99,16 @@ object MediaDownload {
 
     /** File names are X_<tweetId>_<mediaId>_<workId>.<ext>, so saved media can be recognised. */
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
-    private fun existingKeys(context: Context, folder: String): Set<String> = runCatching {
-        if (folder.isEmpty()) return emptySet()
+    private fun existingKeys(context: Context, folder: String): Pair<Set<String>, MutableSet<String>> = runCatching {
+        if (folder.isEmpty()) return emptySet<String>() to mutableSetOf()
         val keys = mutableSetOf<String>()
+        val mediaIds = mutableSetOf<String>()
         val pattern = Regex("^X_(\\d{1,32})_(\\d{1,32})_")
         fun collectNames(names: Iterable<String>) {
-            for (name in names) pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+            for (name in names) {
+                pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+                MediaDownloadPolicy.extractMediaIdFromFilename(name)?.let { mediaIds += it }
+            }
         }
         if (MediaStorage.hasAllFilesAccess(context)) {
             listOf(MediaStorage.folderDir(folder), MediaStorage.legacyFolderDir(folder)).forEach { dir ->
@@ -119,12 +130,13 @@ object MediaDownload {
                     while (cursor.moveToNext()) {
                         val name = cursor.getString(0) ?: continue
                         pattern.find(name)?.let { keys += "${it.groupValues[1]}_${it.groupValues[2]}" }
+                        MediaDownloadPolicy.extractMediaIdFromFilename(name)?.let { mediaIds += it }
                     }
                 }
             }
         }
-        keys
-    }.getOrDefault(emptySet())
+        keys to mediaIds
+    }.getOrDefault(emptySet<String>() to mutableSetOf())
 
     private fun workRequest(url: String, tweetId: String, mediaId: String, type: String,
                             folder: String, batchId: String? = null) = OneTimeWorkRequestBuilder<MediaDownloadWorker>()

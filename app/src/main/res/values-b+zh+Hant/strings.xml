@@ -386,4 +386,6 @@
     <string name="media_migration_done">已將 %1$d 個媒體遷移至 DCIM/X/</string>
     <string name="media_migration_partial">已遷移 %1$d，略過 %2$d，失敗 %3$d</string>
     <string name="media_migration_none">舊目錄 Download/X/ 中沒有需要遷移的檔案</string>
+    <string name="profile_download_include_reposts">主頁下載包含轉貼與引用貼文</string>
+    <string name="profile_download_include_reposts_summary">預設關閉，僅儲存原貼主自行發布的媒體（涵蓋「媒體」與「貼文」分頁）。開啟後也會將「貼文」分頁中轉貼與引用貼文的媒體儲存至目前主頁資料夾。</string>
 </resources>

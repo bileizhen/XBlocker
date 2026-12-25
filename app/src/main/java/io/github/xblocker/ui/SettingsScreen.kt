@@ -153,6 +153,13 @@ internal fun LazyListScope.settingsItems(
                 checked = state.hideMediaFromGallery,
                 onCheckedChange = onToggleHideMediaFromGallery,
             )
+            SwitchPreference(
+                title = resources.getString(R.string.profile_download_include_reposts),
+                summary = resources.getString(R.string.profile_download_include_reposts_summary),
+                startAction = { SettingsIcon(Icons.Rounded.Save) },
+                checked = state.profileDownloadIncludeReposts,
+                onCheckedChange = vm::setProfileDownloadIncludeReposts,
+            )
             val legacy = state.legacyMedia
             if (legacy != null && legacy.hasLegacy) {
                 ArrowPreference(

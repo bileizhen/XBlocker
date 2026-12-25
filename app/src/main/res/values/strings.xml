@@ -386,4 +386,6 @@
     <string name="media_migration_done">Migrated %1$d items to DCIM/X/</string>
     <string name="media_migration_partial">Migrated %1$d, skipped %2$d, failed %3$d</string>
     <string name="media_migration_none">No legacy media found in Download/X/</string>
+    <string name="profile_download_include_reposts">Include reposts &amp; quotes in profile downloads</string>
+    <string name="profile_download_include_reposts_summary">Off by default: saves only the profile owner\'s own posts across Media and Posts tabs. When enabled, also saves media from reposted and quoted posts into this profile\'s folder.</string>
 </resources>

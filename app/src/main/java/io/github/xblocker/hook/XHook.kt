@@ -109,6 +109,7 @@ class XHook : IXposedHookLoadPackage {
         @Volatile private var enabled = false
         @Volatile private var nativeStatus = false
         @Volatile private var focusStatus = false
+        @Volatile private var profileDownloadIncludeReposts = false
         private var lastSnapshot = ""
         private var hooks = 0
         private var adapter = ""
@@ -149,7 +150,7 @@ class XHook : IXposedHookLoadPackage {
                     }
             }.also { sspAds = it }.install() }
                 .onFailure { XposedBridge.log("XBlocker.SSP: initialization skipped: ${it.javaClass.simpleName}") }
-            Thread({ runCatching { MediaDownloadHook(context, loader).also { mediaDownload = it }.install() }
+            Thread({ runCatching { MediaDownloadHook(context, loader) { profileDownloadIncludeReposts }.also { mediaDownload = it }.install() }
                 .onFailure { XposedBridge.log("XBlocker.Media: initialization skipped: ${it.javaClass.simpleName}") }
             }, "XBlocker-media-scan").apply { isDaemon = true }.start()
             // Whether X currently shows any activity; drives fluid-cloud capsule visibility.
@@ -190,7 +191,7 @@ class XHook : IXposedHookLoadPackage {
             val method = checkNotNull(resolution.method) { resolution.report.details }
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
-                    if (!enabled || p.hasThrowable()) return
+                    if (!enabled || p.hasThrowable() || ProfileMediaFetchGuard.isActive()) return
                     val original = p.result ?: return
                     try { p.result = responseFilter.filter(original) }
                     catch (e: Exception) { error = "过滤已跳过：${e.javaClass.simpleName}" }
@@ -367,6 +368,7 @@ class XHook : IXposedHookLoadPackage {
             blockPromoted = settings.blockPromoted
             nativeStatus = json.optBoolean("fluidCloud", false)
             focusStatus = !BuildConfig.FPA_COMPAT && json.optBoolean("focusNotification", false)
+            profileDownloadIncludeReposts = json.optBoolean("profileDownloadIncludeReposts", false)
             hostConfig?.let { cache -> runCatching { cache.save(snapshot) }
                 .onFailure { XposedBridge.log("XBlocker.FPA: config cache write failed: ${it.javaClass.simpleName}") } }
             lastSnapshot = snapshot
@@ -404,7 +406,8 @@ class XHook : IXposedHookLoadPackage {
             }
             JSONObject().put("settings", JSONObject(settings)).put("cloud", cloud)
                 .put("fluidCloud", prefs.getBoolean("fluidCloud", false))
-                .put("focusNotification", prefs.getBoolean("focusNotification", false)).toString()
+                .put("focusNotification", prefs.getBoolean("focusNotification", false))
+                .put("profileDownloadIncludeReposts", prefs.getBoolean("profileDownloadIncludeReposts", false)).toString()
         }.onFailure { if (prefsFailureLogged.compareAndSet(false, true)) XposedBridge.log("XBlocker: prefs fallback error: ${it.javaClass.simpleName}: ${it.message?.take(120)}") }.getOrNull()
     }
 }

@@ -33,7 +33,8 @@ class Repository(context: Context) {
     } }
     fun cloud(): String = prefs.getString("cloud", "")!!
     fun snapshot(): String = JSONObject().put("settings", ConfigCodec.encode(settings())).put("cloud", cloud())
-        .put("fluidCloud", fluidCloud()).put("focusNotification", focusNotification()).toString()
+        .put("fluidCloud", fluidCloud()).put("focusNotification", focusNotification())
+        .put("profileDownloadIncludeReposts", profileDownloadIncludeReposts()).toString()
     fun lastSync(): Long = prefs.getLong("lastSync", 0)
     fun syncError(): String = prefs.getString("syncError", "")!!
     fun etag(): String = prefs.getString("etag", "")!!
@@ -122,6 +123,9 @@ class Repository(context: Context) {
     /** Default true: write DCIM/X/.nomedia so system galleries do not scan saved media. */
     fun hideMediaFromGallery(): Boolean = prefs.getBoolean("hideMediaFromGallery", true)
     fun setHideMediaFromGallery(enabled: Boolean) { check(prefs.edit().putBoolean("hideMediaFromGallery", enabled).commit()); makeSharedPrefsReadable() }
+    /** Default false: profile "Download all" collects only the profile owner's own posts unless enabled. */
+    fun profileDownloadIncludeReposts(): Boolean = prefs.getBoolean("profileDownloadIncludeReposts", false)
+    fun setProfileDownloadIncludeReposts(enabled: Boolean) { check(prefs.edit().putBoolean("profileDownloadIncludeReposts", enabled).commit()); makeSharedPrefsReadable() }
     /** Migration schema version already completed or dismissed by the user. */
     fun mediaMigrationPromptVersion(): Int = prefs.getInt("mediaMigrationPromptVersion", 0)
     fun setMediaMigrationPromptHandled(version: Int) { commitAndShare(prefs.edit().putInt("mediaMigrationPromptVersion", version)) }

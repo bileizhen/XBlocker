@@ -15,6 +15,7 @@ import android.widget.Toast
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import io.github.xblocker.core.ProfileMediaItem
+import io.github.xblocker.core.ProfileMediaParseOptions
 import io.github.xblocker.core.ProfileMediaParser
 import io.github.xblocker.core.ProfileMediaRun
 import io.github.xblocker.download.MediaDownloadPolicy
@@ -75,14 +76,36 @@ internal object HostGraphQlClient {
 }
 
 /**
+ * Marks threads executing XBlocker's own profile-collection GraphQL requests so XHook's
+ * TimelineFilter does not strip tweets from the response before ProfileMediaParser reads them.
+ */
+internal object ProfileMediaFetchGuard {
+    private val depth = ThreadLocal<Int>()
+
+    fun isActive(): Boolean = (depth.get() ?: 0) > 0
+
+    inline fun <T> run(block: () -> T): T {
+        val previous = depth.get() ?: 0
+        depth.set(previous + 1)
+        return try {
+            block()
+        } finally {
+            if (previous == 0) depth.remove() else depth.set(previous)
+        }
+    }
+}
+
+/**
  * Adds a native "download all" pill to the right of the profile header's Follow button and pages
- * through UserProfileMediaTimelineQuery with the host's authenticated OkHttp client.
+ * through UserProfileMediaTimelineQuery and UserWithProfileTweetsQueryV2 with the host's
+ * authenticated OkHttp client.
  */
 internal class ProfileMediaHook(
     private val context: Context,
     private val loader: ClassLoader,
     private val targets: ProfileMediaTargets,
     private val fallbackIcon: Any? = null,
+    private val includeReposts: () -> Boolean = { false },
     private val onBatchQueued: (() -> Unit)? = null,
 ) {
     private data class User(val id: String, val handle: String, val name: String?, val avatar: String?) {
@@ -90,6 +113,11 @@ internal class ProfileMediaHook(
     }
 
     private data class HttpResult(val code: Int, val body: String, val retryAfter: Long)
+    private data class EnqueueCounts(val queued: Int, val alreadySaved: Int, val rejected: Int)
+    private enum class TimelineSource(val zh: String, val en: String, val operationName: String, val includeSort: Boolean) {
+        MEDIA("媒体页", "Media", "UserProfileMediaTimelineQuery", false),
+        POSTS("帖子页", "Posts", "UserWithProfileTweetsQueryV2", true),
+    }
 
     /** Row currently being composed; the follow-button hook appends our pill after it when set. */
     private class RowContext(val user: User, val callback: Any, val marker: Any, val item: Any)
@@ -148,12 +176,15 @@ internal class ProfileMediaHook(
     private val menuWrappers = Collections.synchronizedMap(WeakHashMap<Any, Any>())
     private val operationClass = loader.loadClass(targets.operation)
     private val operationNameMethod = operationClass.getMethod(targets.operationName)
-    private val operationConstructor = operationClass.getConstructor(String::class.java, String::class.java)
+    private val operationConstructor by lazy {
+        runCatching { operationClass.getConstructor(String::class.java, String::class.java) }.getOrNull()
+    }
+    private val postsReady = !targets.postsQueryId.isNullOrEmpty()
     private val markers = Collections.synchronizedMap(HashMap<String, Any>())
     private val markerUsers = Collections.synchronizedMap(IdentityHashMap<Any, User>())
     private val callbackWrappers = Collections.synchronizedMap(WeakHashMap<Any, Any>())
     private val http by lazy { Http() }
-    @Volatile private var queryId: String? = null
+    @Volatile private var queryId: String? = targets.operationQueryId
 
     fun install() {
         check(buttonConstructor.parameterCount == 3) { "profile button shape changed" }
@@ -418,6 +449,16 @@ internal class ProfileMediaHook(
         }
     }
 
+    private fun resolveIncludeReposts(): Boolean {
+        val snapshot = runCatching {
+            context.contentResolver.call(bridge, "snapshot", null, null)?.getString("json")
+        }.getOrNull()
+        if (!snapshot.isNullOrEmpty()) {
+            runCatching { return JSONObject(snapshot).optBoolean("profileDownloadIncludeReposts", false) }
+        }
+        return includeReposts()
+    }
+
     private fun start(user: User, filter: MediaFilter = MediaFilter.ALL) {
         // A new request supersedes any run still waiting on the previous profile or a backoff;
         // the notification immediately switches to the profile the user just tapped.
@@ -427,51 +468,86 @@ internal class ProfileMediaHook(
         notifyProgress(user, 0, 0)
         worker.execute {
             var queued = 0
-            var skipped = 0
+            var alreadySaved = 0
+            var unavailable = 0
             var pages = 0
-            var dryPages = 0
+            var recognizedSources = 0
+            var lastError: Throwable? = null
             try {
-                val run = ProfileMediaRun(maxPages = 200, maxMedia = 3_000)
-                var cursor: String? = null
-                while (!run.done && generation.get() == runId) {
-                    val pageJson = fetchPage(user.id, cursor, runId) { seconds ->
-                        // A superseded run must not resurrect the notification the new run owns.
-                        if (generation.get() == runId) notifyProgress(user, pages, run.accepted,
-                            if (chinese()) "被限流，${seconds} 秒后重试…" else "Rate limited, retrying in ${seconds}s…")
-                    }
-                    val page = ProfileMediaParser.parse(pageJson, cursor)
-                    if (!page.recognized) throw IllegalStateException("unrecognized")
+                val includeRepostsAndQuotes = resolveIncludeReposts()
+                val parseOptions = ProfileMediaParseOptions(
+                    ownerUserId = user.id,
+                    includeRepostsAndQuotes = includeRepostsAndQuotes,
+                )
+                val sources = buildList {
+                    add(TimelineSource.MEDIA)
+                    if (postsReady) add(TimelineSource.POSTS)
+                }
+                val run = ProfileMediaRun(maxPages = 240, maxMedia = 3_000)
+                for ((sourceIndex, source) in sources.withIndex()) {
                     if (generation.get() != runId) throw Superseded()
-                    val fresh = run.accept(page)
-                    skipped += page.skipped + fresh.count { !it.allowDownload }
-                    val wanted = fresh.filter { it.allowDownload && filter.accepts(it.type) }
-                    val result = enqueue(user, wanted)
-                    queued += result.first
-                    skipped += result.second
-                    pages++
-                    notifyProgress(user, pages, run.accepted)
-                    if (run.done) break
-                    // A media timeline ends with repeated empty pages; stop early instead of
-                    // walking the host's whole cursor chain for a handful of media.
-                    dryPages = if (fresh.isEmpty()) dryPages + 1 else 0
-                    if (dryPages >= 3) break
-                    val next = page.nextCursor ?: break
-                    if (next == cursor) break
-                    cursor = next
-                    pause(1_200, runId)
+                    if (sourceIndex > 0) {
+                        if (!run.nextSource()) break
+                        pause(1_200, runId)
+                    }
+                    var cursor: String? = null
+                    var sourcePages = 0
+                    var sourceRecognized = false
+                    try {
+                        while (!run.done && sourcePages < 120 && generation.get() == runId) {
+                            val pageJson = fetchPage(source, user.id, cursor, runId) { seconds ->
+                                // A superseded run must not resurrect the notification the new run owns.
+                                if (generation.get() == runId) notifyProgress(user, pages, run.accepted,
+                                    if (chinese()) "被限流，${seconds} 秒后重试…" else "Rate limited, retrying in ${seconds}s…",
+                                    source)
+                            }
+                            val page = ProfileMediaParser.parse(pageJson, cursor, parseOptions)
+                            if (!page.recognized) throw IllegalStateException("unrecognized")
+                            sourceRecognized = true
+                            if (generation.get() != runId) throw Superseded()
+                            val fresh = run.accept(page)
+                            unavailable += page.skipped
+                            val wanted = fresh.filter { filter.accepts(it.type) }
+                            val result = enqueue(user, wanted)
+                            queued += result.queued
+                            alreadySaved += result.alreadySaved
+                            unavailable += result.rejected
+                            pages++
+                            sourcePages++
+                            notifyProgress(user, pages, run.accepted, source = source)
+                            if (run.done || run.emptyTweetPages >= 3) break
+                            val next = page.nextCursor ?: break
+                            if (next == cursor) break
+                            cursor = next
+                            pause(1_200, runId)
+                        }
+                        if (sourceRecognized) recognizedSources++
+                    } catch (e: Throwable) {
+                        if (e is Superseded || generation.get() != runId) throw e
+                        if (sourceRecognized) recognizedSources++
+                        lastError = e
+                        XposedBridge.log("XBlocker.Profile: ${source.operationName} stopped: ${e.javaClass.simpleName}: ${e.message?.take(120)}")
+                    }
                 }
                 if (generation.get() != runId) throw Superseded()
+                if (recognizedSources == 0 && lastError != null) throw lastError
+                val totalSkipped = alreadySaved + unavailable
                 val message = when {
-                    queued == 0 && skipped > 0 ->
-                        if (chinese()) "这 $skipped 个媒体已经下载过了" else "All $skipped media were already downloaded"
+                    queued == 0 && alreadySaved > 0 && unavailable == 0 ->
+                        if (chinese()) "这 $alreadySaved 个媒体已经下载过了" else "All $alreadySaved media were already downloaded"
+                    queued == 0 && alreadySaved > 0 && unavailable > 0 ->
+                        if (chinese()) "已跳过 $alreadySaved 个已下载、$unavailable 个不可用媒体"
+                        else "Skipped $alreadySaved already downloaded and $unavailable unavailable media"
+                    queued == 0 && unavailable > 0 ->
+                        if (chinese()) "发现的 $unavailable 个媒体暂不可下载" else "Found $unavailable media, none downloadable"
                     queued == 0 -> if (chinese()) "没有找到可下载的媒体" else "No downloadable media found"
                     else -> if (chinese()) "已加入 $queued 个下载到 DCIM/X/${user.folder}/" +
-                        (if (skipped > 0) "，跳过 $skipped 个" else "")
+                        (if (totalSkipped > 0) "，跳过 $totalSkipped 个" else "")
                     else "Queued $queued downloads to DCIM/X/${user.folder}/" +
-                        (if (skipped > 0) ", skipped $skipped" else "")
+                        (if (totalSkipped > 0) ", skipped $totalSkipped" else "")
                 }
                 toast(message)
-                XposedBridge.log("XBlocker.Profile: pages=$pages queued=$queued skipped=$skipped capped=${run.capped}")
+                XposedBridge.log("XBlocker.Profile: pages=$pages queued=$queued saved=$alreadySaved unavailable=$unavailable includeReposts=$includeRepostsAndQuotes capped=${run.capped}")
             } catch (e: Throwable) {
                 if (e is Superseded || generation.get() != runId) return@execute
                 val message = when {
@@ -502,16 +578,17 @@ internal class ProfileMediaHook(
     }
 
     /** Ongoing notification so long timelines show page/media counts instead of a silent wait. */
-    private fun notifyProgress(user: User, pages: Int, found: Int, note: String? = null) {
+    private fun notifyProgress(user: User, pages: Int, found: Int, note: String? = null, source: TimelineSource? = null) {
         runCatching {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             manager.createNotificationChannel(NotificationChannel(MEDIA_CHANNEL,
                 if (chinese()) "媒体抓取" else "Media fetch", NotificationManager.IMPORTANCE_LOW)
                 .apply { setShowBadge(false) })
+            val prefix = source?.let { if (chinese()) "${it.zh} · " else "${it.en} · " }.orEmpty()
             val text = note ?: when {
-                pages <= 0 -> if (chinese()) "正在读取第 1 页…" else "Reading page 1…"
-                else -> if (chinese()) "已获取 $pages 页 · 发现 $found 个媒体"
-                else "Fetched $pages pages · $found media"
+                pages <= 0 -> if (chinese()) "${prefix}正在读取第 1 页…" else "${prefix}Reading page 1…"
+                else -> if (chinese()) "${prefix}已获取 $pages 页 · 发现 $found 个媒体"
+                else "${prefix}Fetched $pages pages · $found media"
             }
             val launch = Intent().setComponent(ComponentName(MODULE_PACKAGE, MODULE_ACTIVITY))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -534,11 +611,11 @@ internal class ProfileMediaHook(
         runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(MEDIA_NOTIFICATION_ID) }
     }
 
-    private fun fetchPage(restId: String, cursor: String?, runId: Int, onRateLimit: (Long) -> Unit): String {
+    private fun fetchPage(source: TimelineSource, restId: String, cursor: String?, runId: Int, onRateLimit: (Long) -> Unit): String {
         var attempt = 0
         while (true) {
             if (generation.get() != runId) throw Superseded()
-            val result = execute(restId, cursor)
+            val result = execute(source, restId, cursor)
             if (result.code in 200..299) return result.body
             if ((result.code == 429 || result.code >= 500) && attempt++ < 3) {
                 val wait = result.retryAfter.coerceIn(1, 60)
@@ -550,15 +627,32 @@ internal class ProfileMediaHook(
         }
     }
 
-    private fun execute(restId: String, cursor: String?): HttpResult {
+    private fun execute(source: TimelineSource, restId: String, cursor: String?): HttpResult {
         val client = HostGraphQlClient.client ?: throw IllegalStateException("network-not-ready")
-        val operation = operationConstructor.newInstance(restId, cursor)
-        val name = operationNameMethod.invoke(operation) as String
-        val id = queryId ?: resolveQueryId(operation, name)?.also { queryId = it }
-            ?: throw IllegalStateException("query-id-missing")
+        val (id, name) = when (source) {
+            TimelineSource.MEDIA -> {
+                val cachedId = queryId
+                if (cachedId != null) {
+                    cachedId to source.operationName
+                } else {
+                    val ctor = operationConstructor ?: throw IllegalStateException("query-id-missing")
+                    val operation = ctor.newInstance(restId, cursor)
+                    val opName = operationNameMethod.invoke(operation) as String
+                    val resolved = resolveQueryId(operation, opName)?.also { queryId = it }
+                        ?: throw IllegalStateException("query-id-missing")
+                    resolved to opName
+                }
+            }
+            TimelineSource.POSTS -> {
+                val postsId = targets.postsQueryId ?: throw IllegalStateException("posts-query-id-missing")
+                postsId to source.operationName
+            }
+        }
         val variables = JSONObject().put("rest_id", restId).put("count", JSONObject.NULL)
             .put("cursor", cursor ?: JSONObject.NULL).put("autoplay_enabled", JSONObject.NULL)
-            .put("context", JSONObject.NULL).put("cards_platform", JSONObject.NULL).toString()
+            .put("context", JSONObject.NULL).put("cards_platform", JSONObject.NULL)
+            .apply { if (source.includeSort) put("sort_by_most_liked", JSONObject.NULL) }
+            .toString()
         val url = "https://api.x.com/graphql/$id/$name?variables=" + URLEncoder.encode(variables, "UTF-8")
         return http.execute(client, url)
     }
@@ -568,9 +662,10 @@ internal class ProfileMediaHook(
         .mapNotNull { method -> runCatching { method.invoke(operation) as? String }.getOrNull() }
         .firstOrNull { it.matches(Regex("[A-Za-z0-9_-]{8,64}")) && it != name }
 
-    private fun enqueue(user: User, items: List<ProfileMediaItem>): Pair<Int, Int> {
-        if (items.isEmpty()) return 0 to 0
+    private fun enqueue(user: User, items: List<ProfileMediaItem>): EnqueueCounts {
+        if (items.isEmpty()) return EnqueueCounts(0, 0, 0)
         var queued = 0
+        var alreadySaved = 0
         var rejected = 0
         for (chunk in items.chunked(150)) {
             val array = JSONArray()
@@ -589,12 +684,12 @@ internal class ProfileMediaHook(
             if (result == null) rejected += chunk.size
             else {
                 queued += result.getInt("queued", 0)
+                alreadySaved += result.getInt("skipped", 0)
                 rejected += result.getInt("rejected", 0)
-                rejected += result.getInt("skipped", 0)
             }
         }
         if (queued > 0) onBatchQueued?.invoke()
-        return queued to rejected
+        return EnqueueCounts(queued, alreadySaved, rejected)
     }
 
     private fun toast(text: String) { main.post { Toast.makeText(context, text, Toast.LENGTH_LONG).show() } }
@@ -637,9 +732,10 @@ internal class ProfileMediaHook(
             val call = newCall.invoke(client, request)
             // X's client may have no timeouts; a hung call would otherwise pin this run forever.
             runCatching {
-                callTimeoutSetter.invoke(callTimeoutGetter.invoke(call), 25_000L, TimeUnit.SECONDS)
+                callTimeoutSetter.invoke(callTimeoutGetter.invoke(call), 25L, TimeUnit.SECONDS)
             }
-            val response = executeCall.invoke(call) ?: throw IllegalStateException("no response")
+            val response = ProfileMediaFetchGuard.run { executeCall.invoke(call) }
+                ?: throw IllegalStateException("no response")
             return try {
                 val code = responseCode.invoke(response) as Int
                 val body = responseBody.invoke(response)

@@ -47,6 +47,7 @@ object DiagnosticReport {
             put("checkNames", state.settings.checkNames)
             put("blockPromoted", state.settings.blockPromoted)
             put("blockReposts", state.settings.blockReposts)
+            put("profileDownloadIncludeReposts", state.profileDownloadIncludeReposts)
             put("cloudEnabled", state.settings.cloudEnabled)
             put("fluidCloud", state.fluidCloud)
             put("autoUpdate", state.autoUpdate)
