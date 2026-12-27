@@ -222,6 +222,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { MediaStorage.syncGalleryVisibility(app, enabled) }
             if (ok) {
+                RemoteConfigSync.syncSavedMediaIdsAsync(app)
                 message(context.getString(if (enabled) R.string.media_gallery_hidden_applied else R.string.media_gallery_visible_applied))
                 mutable.value = mutable.value.copy(mediaRefreshToken = mutable.value.mediaRefreshToken + 1)
             } else {

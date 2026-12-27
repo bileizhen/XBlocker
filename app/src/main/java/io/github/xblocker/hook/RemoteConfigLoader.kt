@@ -75,6 +75,7 @@ internal class RemoteConfigLoader(
     private val onLog: (String) -> Unit = {},
 ) {
     private val configLock = Any()
+    private val savedMediaLock = Any()
     private val configReloadDirty = AtomicBoolean(false)
     private val configReloadRunning = AtomicBoolean(false)
     private val mediaReloadDirty = AtomicBoolean(false)
@@ -91,11 +92,13 @@ internal class RemoteConfigLoader(
     @Volatile private var lastCheckedRemoteConfigFile: String? = null
     @Volatile private var lastCheckedSavedMediaFile: String? = null
     @Volatile private var appliedSavedMediaRev: Long = -1L
+    @Volatile private var cachedSavedMediaIds: String? = null
     @Volatile private var cachedPullSecret: String = ""
 
     fun currentConfigRevision(): Long = appliedVersion?.revision ?: 0L
     fun currentConfigSource(): String = appliedConfigSource
     fun hasUserConfig(): Boolean = appliedVersion != null
+    fun cachedSavedMediaIds(): String? = cachedSavedMediaIds
 
     /** Returns the latest pull_secret from memory (or quick RemotePreferences lookup), never logged. */
     fun pullSecret(): String {
@@ -253,18 +256,31 @@ internal class RemoteConfigLoader(
                 bestMediaFile = name
             }
         }
-        val shouldReadMedia = bestMediaFile != null && (
-            bestMediaRev > appliedSavedMediaRev || bestMediaFile != lastCheckedSavedMediaFile
-            )
-        if (shouldReadMedia) {
-            val fileToRead = bestMediaFile
-            val content = runCatching { remoteSource.readFileText(fileToRead, MAX_SAVED_MEDIA_BYTES) }.getOrNull()
-            if (content != null) {
-                appliedSavedMediaRev = bestMediaRev
-                lastCheckedSavedMediaFile = fileToRead
-                mirrorSavedMediaLocally(content)
-                onSavedMediaUpdated(content)
+        val healedMediaContent: String? = if (bestMediaFile != null) {
+            synchronized(savedMediaLock) {
+                val shouldReadMedia = bestMediaRev > appliedSavedMediaRev ||
+                    bestMediaFile != lastCheckedSavedMediaFile ||
+                    cachedSavedMediaIds == null
+                if (!shouldReadMedia) {
+                    null
+                } else {
+                    val content = runCatching {
+                        remoteSource.readFileText(bestMediaFile, MAX_SAVED_MEDIA_BYTES)
+                    }.getOrNull()
+                    if (content != null) {
+                        mirrorSavedMediaLocallyLocked(content)
+                        cachedSavedMediaIds = content
+                        appliedSavedMediaRev = bestMediaRev
+                        lastCheckedSavedMediaFile = bestMediaFile
+                    }
+                    content
+                }
             }
+        } else {
+            null
+        }
+        if (healedMediaContent != null) {
+            onSavedMediaUpdated(healedMediaContent)
         }
     }
 
@@ -273,16 +289,23 @@ internal class RemoteConfigLoader(
         if (remoteSource.supported) {
             val remote = readRemoteSavedMediaIds(forceRemote)
             if (remote != null) return remote
+            return cachedSavedMediaIds ?: readLocalSavedMediaIds()
         }
-        return readLocalSavedMediaIds()
+        return readLocalSavedMediaIds() ?: cachedSavedMediaIds
     }
 
-    fun readLocalSavedMediaIds(): String? =
-        runCatching { savedMediaStorage.readUtf8(MAX_SAVED_MEDIA_BYTES) }.getOrNull()
+    fun readLocalSavedMediaIds(): String? = synchronized(savedMediaLock) {
+        readLocalSavedMediaIdsLocked()
+    }
 
     fun saveLocalSavedMediaIdsAsync(content: String) {
+        synchronized(savedMediaLock) {
+            cachedSavedMediaIds = content
+        }
         ioExecutor.execute {
-            mirrorSavedMediaLocally(content)
+            synchronized(savedMediaLock) {
+                mirrorSavedMediaLocallyLocked(content)
+            }
         }
     }
 
@@ -400,26 +423,36 @@ internal class RemoteConfigLoader(
         return HostConfigCache.parseAndValidateEnvelope(raw)
     }
 
-    private fun readRemoteSavedMediaIds(force: Boolean): String? {
+    private fun readRemoteSavedMediaIds(force: Boolean): String? = synchronized(savedMediaLock) {
         val prefs = ensureRemotePrefs()
         val pointerRev = prefs?.safeGetLong(RemoteConfigContract.KEY_SAVED_MEDIA_REV, -1L) ?: -1L
         val pointerFile = prefs?.safeGetString(RemoteConfigContract.KEY_SAVED_MEDIA_FILE)?.takeIf { it.isNotBlank() }
 
         var targetFile: String? = pointerFile
         var targetRev: Long = pointerRev
-        if (force || targetFile == null) {
+        if (force || targetFile == null || appliedSavedMediaRev < 0L) {
             val files = runCatching { remoteSource.listFiles() }.getOrDefault(emptyArray())
+            var bestFile: String? = null
+            var bestRev = -1L
             for (name in files) {
                 val rev = RemoteConfigContract.parseSavedMediaRevision(name) ?: continue
-                if (rev > targetRev || targetFile == null) {
-                    targetRev = rev
-                    targetFile = name
+                if (rev > bestRev) {
+                    bestRev = rev
+                    bestFile = name
+                }
+            }
+            if (bestFile != null) {
+                val pointerStillExists = pointerFile != null && pointerFile in files
+                if (!pointerStillExists || bestRev > pointerRev) {
+                    targetFile = bestFile
+                    targetRev = bestRev
                 }
             }
         }
-        val file = targetFile ?: return null
+        val file = targetFile ?: return@synchronized null
         if (!force && file == lastCheckedSavedMediaFile && targetRev <= appliedSavedMediaRev) {
-            return readLocalSavedMediaIds()
+            val existing = cachedSavedMediaIds ?: readLocalSavedMediaIdsLocked()
+            if (existing != null) return@synchronized existing
         }
         var content = runCatching { remoteSource.readFileText(file, MAX_SAVED_MEDIA_BYTES) }.getOrNull()
         if (content == null && file == pointerFile) {
@@ -437,21 +470,31 @@ internal class RemoteConfigLoader(
             if (bestFile != null && bestFile != file) {
                 content = runCatching { remoteSource.readFileText(bestFile, MAX_SAVED_MEDIA_BYTES) }.getOrNull()
                 if (content != null) {
+                    mirrorSavedMediaLocallyLocked(content)
+                    cachedSavedMediaIds = content
                     lastCheckedSavedMediaFile = bestFile
                     appliedSavedMediaRev = bestRev
-                    mirrorSavedMediaLocally(content)
-                    return content
+                    return@synchronized content
                 }
             }
         }
-        if (content == null) return null
+        if (content == null) return@synchronized null
+        mirrorSavedMediaLocallyLocked(content)
+        cachedSavedMediaIds = content
         lastCheckedSavedMediaFile = file
         if (targetRev >= 0L) appliedSavedMediaRev = targetRev
-        mirrorSavedMediaLocally(content)
-        return content
+        content
     }
 
-    private fun mirrorSavedMediaLocally(content: String) {
+    private fun readLocalSavedMediaIdsLocked(): String? {
+        val local = runCatching { savedMediaStorage.readUtf8(MAX_SAVED_MEDIA_BYTES) }.getOrNull()
+        if (local != null && cachedSavedMediaIds == null) {
+            cachedSavedMediaIds = local
+        }
+        return local
+    }
+
+    private fun mirrorSavedMediaLocallyLocked(content: String) {
         runCatching { savedMediaStorage.writeUtf8(content) }
             .onFailure { onLog("XBlocker.Media: local saved-media cache write failed: ${it.javaClass.simpleName}") }
     }

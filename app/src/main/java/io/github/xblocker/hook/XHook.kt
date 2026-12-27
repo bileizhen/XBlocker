@@ -226,7 +226,7 @@ internal object XHook {
             // 3. Install media download & zero-wakeup saved badge hooks on a daemon thread.
             Thread({
                 runCatching {
-                    MediaDownloadHook(
+                    val hook = MediaDownloadHook(
                         bridge = hookBridge,
                         context = context,
                         app = app,
@@ -235,7 +235,11 @@ internal object XHook {
                         savedMediaIdsProvider = { remoteConfigLoader.loadSavedMediaIds(forceRemote = false) },
                         postDownloadIdsProvider = ::fetchSavedMediaIdsAfterUserDownload,
                         localSavedMediaWriter = { content -> remoteConfigLoader.saveLocalSavedMediaIdsAsync(content) },
-                    ).also { mediaDownload = it }.install()
+                    ).also { mediaDownload = it }
+                    hook.install()
+                    // Replay any saved-media update received from L0/RemotePreferences while DexKit
+                    // media scan was running (before MediaDownloadHook finished assigning savedBadge).
+                    remoteConfigLoader.cachedSavedMediaIds()?.let { hook.onSavedMediaIdsUpdated(it) }
                 }.onFailure { hookBridge.log("XBlocker.Media: initialization skipped: ${it.javaClass.simpleName}") }
             }, "XBlocker-media-scan").apply { isDaemon = true }.start()
 
