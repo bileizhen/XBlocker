@@ -53,3 +53,37 @@ internal class FakeVideoTabComponent(
 internal fun buildHeavyDiTree(depth: Int): Any =
     if (depth == 0) Any()
     else FakeHeavyNode(buildHeavyDiTree(depth - 1), buildHeavyDiTree(depth - 1), buildHeavyDiTree(depth - 1))
+
+internal class FakeMediaEntity(
+    val id: String,
+    val url: String = "https://t.co/abc",
+) {
+    override fun toString(): String =
+        "MediaEntity(id=$id, url=$url, displayUrl=pic.x.com/abc, expandedUrl=https://x.com/i/status/$id, startIdx=0, endIdx=10, grokPostId=null)"
+}
+
+internal class FakePostIdentifier(private val value: String) {
+    override fun toString(): String = value
+}
+
+internal class FakeVideoRowData(
+    val postId: Any,
+    val text: String,
+    val mediaEntities: List<Any>,
+    val thumbnailUrl: String?,
+    val durationString: String? = "0:14",
+) {
+    override fun toString(): String =
+        "VideoRowData(postId=$postId, text=$text, displayTextRange=0..10, mediaEntities=$mediaEntities, " +
+            "thumbnailUrl=$thumbnailUrl, durationString=$durationString, viewCount=8400, timestamp=2026-12-23T00:00:00Z)"
+}
+
+internal class FakeProfileVideoRowPresenter(
+    val depA: Any,
+    val contextualPost: FakeContextualPost,
+    val depB: Any,
+)
+
+internal class FakeOnClickCapture(val presenter: Any) : () -> Unit {
+    override fun invoke() {}
+}

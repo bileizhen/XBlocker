@@ -338,6 +338,157 @@ internal object HostMediaSelection {
         spec.kind == "video"
     }.getOrDefault(false)
 
+    fun isPlayableMediaModel(model: Any?, schema: MediaModelSchema): Boolean = runCatching {
+        model ?: return false
+        val cls = model.javaClass
+        mediaKindCache[cls]?.let { return it == "video" || it == "gif" }
+        val spec = specFor(model, schema.models) ?: return false
+        if (mediaKindCache.size < 32) mediaKindCache[cls] = spec.kind
+        spec.kind == "video" || spec.kind == "gif"
+    }.getOrDefault(false)
+
+    /**
+     * Extracts a Twitter video mediaId directly from standard video thumbnail CDN URLs
+     * (`ext_tw_video_thumb/<mediaId>/...` or `amplify_video_thumb/<mediaId>/...`).
+     */
+    fun extractVideoMediaIdFromThumbnailUrl(url: String?): String? {
+        if (url.isNullOrEmpty()) return null
+        return VIDEO_THUMB_MEDIA_ID.find(url)?.groupValues?.getOrNull(1)?.takeIf { mediaId.matches(it) }
+    }
+
+    /**
+     * Resolves the rendered video's mediaId for X's Profile → Videos tab horizontal row.
+     *
+     * Resolution order:
+     * 1. Exact playable [MediaContentVideo]/[MediaContentGif] from the row's [onClick] callback
+     *    (which captures the row presenter and owning CanonicalPost, matching [VideoRowData]'s
+     *    postId so mixed-media posts and quote tweets resolve to the exact rendered video).
+     * 2. Video thumbnail CDN URL on [rowData] (`ext_tw_video_thumb`/`amplify_video_thumb`).
+     * 3. Unambiguous single `MediaEntity(id=...)` in [rowData]'s media-entities list.
+     */
+    fun findVideoRowMediaId(rowData: Any?, onClick: Any?, schema: MediaModelSchema): String? = runCatching {
+        val expectedPostId = extractVideoRowPostId(rowData)
+        findPlayableMediaIdInCallback(onClick, expectedPostId, schema)?.let { return it }
+        extractVideoMediaIdFromRowData(rowData)
+    }.getOrNull()
+
+    private fun extractVideoRowPostId(rowData: Any?): String? {
+        rowData ?: return null
+        val text = runCatching { rowData.toString() }.getOrNull() ?: return null
+        if (!text.startsWith("VideoRowData(postId=")) return null
+        val raw = text.substringAfter("VideoRowData(postId=").substringBefore(", text=")
+        val id = raw.removePrefix("PostIdentifier(value=").removeSuffix(")")
+        return id.takeIf { USER_ID.matches(it) }
+    }
+
+    private fun findPlayableMediaIdInCallback(
+        onClick: Any?,
+        expectedPostId: String?,
+        schema: MediaModelSchema,
+    ): String? {
+        onClick ?: return null
+        val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        val highQueue = ArrayDeque<Pair<Any, Int>>()
+        val normalQueue = ArrayDeque<Pair<Any, Int>>()
+        var fallbackPlayableId: String? = null
+
+        fun enqueue(value: Any, depth: Int, highPriority: Boolean) {
+            if (depth > 5) return
+            if (!seen.add(value)) return
+            val node = value to depth
+            if (highPriority) highQueue.addLast(node) else normalQueue.addLast(node)
+        }
+
+        enqueue(onClick, 0, highPriority = true)
+        var budget = 256
+        while ((highQueue.isNotEmpty() || normalQueue.isNotEmpty()) && budget-- > 0) {
+            val (value, depth) = if (highQueue.isNotEmpty()) highQueue.removeFirst() else normalQueue.removeFirst()
+            if (value is Lazy<*> || isTerminalValue(value)) continue
+            if (isPlayableMediaModel(value, schema)) {
+                mediaIdOf(value, schema)?.let { return it }
+                continue
+            }
+            if (specFor(value, schema.models) != null) continue
+            if (value is Iterable<*> || value.javaClass.isArray) continue
+            val className = value.javaClass.name
+            if (isUnwrappableHolder(className)) {
+                val getter = runCatching { value.javaClass.getMethod("getValue") }.getOrNull()
+                val inner = if (getter != null) runCatching { getter.invoke(value) }.getOrNull() else null
+                if (inner != null) enqueue(inner, depth, highPriority = true)
+                continue
+            }
+            if (value !== onClick && !isInspectable(value, className)) continue
+            val fields = nonStaticObjectFields(value)
+            var foundMediaList = false
+            var firstPlayableId: String? = null
+            for (field in fields) {
+                if (field !is Iterable<*> && !field.javaClass.isArray) continue
+                val items = if (field is Iterable<*>) field else (field as? Array<*>)?.asIterable() ?: continue
+                var count = 0
+                for (item in items) {
+                    if (count++ >= 16) break
+                    if (item == null) continue
+                    if (specFor(item, schema.models) != null) {
+                        foundMediaList = true
+                        if (firstPlayableId == null && isPlayableMediaModel(item, schema)) {
+                            firstPlayableId = mediaIdOf(item, schema)
+                        }
+                    }
+                }
+                if (firstPlayableId != null) break
+            }
+            if (foundMediaList) {
+                val id = firstPlayableId
+                if (id != null) {
+                    if (expectedPostId == null) return id
+                    val printed = runCatching { value.toString() }.getOrNull()
+                    if (printed != null && (printed.startsWith("CanonicalPost(id=$expectedPostId,") ||
+                            printed.startsWith("CanonicalPost(id=PostIdentifier(value=$expectedPostId)"))) {
+                        return id
+                    }
+                    if (printed == null || !printed.startsWith("CanonicalPost(id=")) {
+                        if (fallbackPlayableId == null) fallbackPlayableId = id
+                    }
+                }
+                // Do not descend from one post's media/sub-fields into nested unrelated graphs unless
+                // expectedPostId is still unresolved (e.g. wrapper holding CanonicalPost).
+            }
+            for (child in fields) {
+                if (child is Lazy<*> || isTerminalValue(child) || child is Iterable<*> || child.javaClass.isArray) continue
+                val childName = child.javaClass.name
+                val high = isHighPriority(child, childName) || childName.startsWith("com.x.profile.")
+                enqueue(child, depth + 1, highPriority = high)
+            }
+        }
+        return fallbackPlayableId
+    }
+
+    private fun extractVideoMediaIdFromRowData(rowData: Any?): String? {
+        rowData ?: return null
+        val fields = nonStaticObjectFields(rowData)
+        // Prefer video thumbnail URL first (disambiguates mixed photo+video posts).
+        for (field in fields) {
+            if (field is String) {
+                extractVideoMediaIdFromThumbnailUrl(field)?.let { return it }
+            }
+        }
+        // Fallback: unambiguous single MediaEntity(id=...) entry on VideoRowData.mediaEntities.
+        val entityIds = LinkedHashSet<String>()
+        for (field in fields) {
+            if (field !is Iterable<*> && !field.javaClass.isArray) continue
+            val items = if (field is Iterable<*>) field else (field as? Array<*>)?.asIterable() ?: continue
+            var count = 0
+            for (item in items) {
+                if (count++ >= 16) break
+                val text = runCatching { item?.toString() }.getOrNull() ?: continue
+                if (!text.startsWith("MediaEntity(id=")) continue
+                val id = text.substringAfter("MediaEntity(id=").substringBefore(", ")
+                if (mediaId.matches(id)) entityIds += id
+            }
+        }
+        return entityIds.singleOrNull()
+    }
+
     /** X's own Download Video row is gated on this model flag; null means the model does not expose it. */
     fun isDownloadable(model: Any?, schema: MediaModelSchema): Boolean? = runCatching {
         model ?: return null
@@ -481,4 +632,5 @@ internal object HostMediaSelection {
 
     private val mediaId = Regex("[A-Za-z0-9_-]{1,128}")
     private val propertyName = Regex("[A-Za-z][A-Za-z0-9_]*")
+    private val VIDEO_THUMB_MEDIA_ID = Regex("^https://pbs\\.twimg\\.com/(?:ext_tw_video_thumb|amplify_video_thumb)/(\\d{1,32})/")
 }

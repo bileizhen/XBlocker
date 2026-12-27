@@ -273,4 +273,238 @@ class SavedMediaBadgeSyncTest {
         assertEquals(setOf("100", "200"), index.snapshot())
         assertEquals(3, revisions)
     }
+
+    @Test fun profileVideoRowHookWrapsThumbnailModifierClearsChangedBitsAndSurvivesIndependentRecomposition() {
+        val drawCalls = mutableListOf<Any>()
+        val hookedBefore = linkedMapOf<java.lang.reflect.Executable, (BeforeCall) -> Unit>()
+        val hookedBeforeAfter = linkedMapOf<java.lang.reflect.Executable, Pair<(BeforeCall) -> Any?, (AfterCall, Any?) -> Unit>>()
+
+        val fakeBridge = object : HookBridge {
+            override val isModernApi = true
+            override val apiVersion = 102
+            override val supportsRemoteConfig = true
+            override val moduleApkPath: String? = null
+            override fun hookBefore(target: java.lang.reflect.Executable, onBefore: (BeforeCall) -> Unit) {
+                hookedBefore[target] = onBefore
+            }
+            override fun hookAfter(target: java.lang.reflect.Executable, includeThrowable: Boolean, onAfter: (AfterCall) -> Unit) {}
+            override fun hookBeforeAfter(
+                target: java.lang.reflect.Executable,
+                onBefore: (BeforeCall) -> Any?,
+                onAfter: (AfterCall, Any?) -> Unit,
+            ) {
+                hookedBeforeAfter[target] = onBefore to onAfter
+            }
+            override fun log(priority: Int, tag: String, message: String) {}
+        }
+
+        val fakeSchema = MediaModelSchema(
+            models = listOf(
+                MediaModelClass(
+                    FakeVideoModel::class.java.name,
+                    "video",
+                    "MediaContentVideo(",
+                    FakeVideoModel::class.java.declaredFields
+                        .filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                        .map { MediaModelField(FakeVideoModel::class.java.name, it.name, it.type.name) },
+                ),
+            ),
+            variants = emptyList(),
+        )
+        val rowMethod = FakeProfileVideoComposables::class.java.getDeclaredMethod(
+            "renderRow",
+            Any::class.java,
+            Any::class.java,
+            Function0::class.java,
+            androidx.compose.ui.Modifier::class.java,
+            androidx.compose.runtime.Composer::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        val thumbMethod = FakeProfileVideoComposables::class.java.getDeclaredMethod(
+            "renderThumb",
+            String::class.java,
+            String::class.java,
+            Any::class.java,
+            androidx.compose.ui.Modifier::class.java,
+            androidx.compose.runtime.Composer::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        val drawWithContentMethod = FakeComposeDrawHooks::class.java.getDeclaredMethod(
+            "drawWithContent",
+            androidx.compose.ui.Modifier::class.java,
+            Function1::class.java,
+        )
+        val drawContentMethod = FakeDrawScope::class.java.getDeclaredMethod("drawContent")
+
+        fun descOf(m: java.lang.reflect.Method): String {
+            fun jvm(c: Class<*>): String = when (c) {
+                Void.TYPE -> "V"
+                Int::class.javaPrimitiveType -> "I"
+                else -> "L${c.name.replace('.', '/')};"
+            }
+            return "${jvm(m.declaringClass)}->${m.name}(${m.parameterTypes.joinToString("") { jvm(it) }})${jvm(m.returnType)}"
+        }
+
+        val targets = MediaMenuTargets(
+            models = fakeSchema,
+            videoMenus = emptyList(),
+            photoSheet = null,
+            photoPopup = null,
+            sheetRender = null,
+            itemConstructor = null,
+            itemIdField = null,
+            toImmutable = null,
+            iconConstructor = null,
+            popupRow = null,
+            photoDownloadEnum = null,
+            profileVideoRowRenderer = descOf(rowMethod),
+            profileVideoThumbnailRenderer = descOf(thumbMethod),
+            drawWithContent = descOf(drawWithContentMethod),
+            drawContent = descOf(drawContentMethod),
+        )
+
+        FakeComposeDrawHooks.capturedProxies.clear()
+        val overlay = SavedMediaBadgeOverlay(
+            bridge = fakeBridge,
+            context = FakeContextStub.newContext(),
+            app = FakeContextStub.newApp(),
+            loader = SavedMediaBadgeSyncTest::class.java.classLoader!!,
+            targets = targets,
+            main = FakeContextStub.newHandler(),
+            function1 = Function1::class.java,
+            unit = Unit,
+            chinese = { true },
+            savedMediaIdsProvider = { "2135276735294062592" },
+        )
+
+        assertTrue("Expected overlay.install() to hook profile video row composables", overlay.install())
+        val (rowBefore, rowAfter) = hookedBeforeAfter[rowMethod]!!
+        val thumbBefore = hookedBefore[thumbMethod]!!
+
+        val author = com.x.media.FakeUser("1534960200116908032", "kotomi0km", "空明kotomi")
+        val videoModel = FakeVideoModel("2135276735294062592")
+        val presenter = com.x.media.FakeProfileVideoRowPresenter(
+            depA = Any(),
+            contextualPost = com.x.media.FakeContextualPost(
+                com.x.media.FakeCanonicalPost("2135276735294062592", listOf(videoModel), author),
+            ),
+            depB = Any(),
+        )
+        val thumbUrl = "https://pbs.twimg.com/media/CustomPosterNoId.jpg"
+        val rowData = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2135276735294062592"),
+            text = "video",
+            mediaEntities = emptyList(),
+            thumbnailUrl = thumbUrl,
+        )
+        val onClick = com.x.media.FakeOnClickCapture(presenter)
+        val baseModifier = FakeModifier("width(168dp)")
+
+        // 1. Simulate row composition -> thumbnail composition with Compose static changed bits 0x0C00 for modifier (param 3).
+        val rowArgs = arrayOf<Any?>(rowData, null, onClick, baseModifier, null, 0)
+        val state = rowBefore(ArrayBeforeCall(rowArgs))
+        val thumbArgs = arrayOf<Any?>(thumbUrl, "0:14", null, baseModifier, null, 0x0C00)
+        thumbBefore(ArrayBeforeCall(thumbArgs))
+        rowAfter(ArrayAfterCall(rowArgs), state)
+
+        assertNotSame("Thumbnail modifier must be wrapped with drawWithContent", baseModifier, thumbArgs[3])
+        assertEquals("Compose changed bits for modifier (param 3, shift 10) must be cleared", 0x0000, thumbArgs[5])
+        assertEquals(1, FakeComposeDrawHooks.capturedProxies.size)
+        val firstProxy = FakeComposeDrawHooks.capturedProxies.last()
+        assertEquals("XBlocker saved badge (2135276735294062592)", firstProxy.toString())
+
+        // 2. Simulate independent thumbnail recomposition WITHOUT rowBefore running — must reuse cached thumbnailUrl -> mediaId!
+        val recomposeThumbArgs = arrayOf<Any?>(thumbUrl, "0:14", null, baseModifier, null, 0x0C00)
+        thumbBefore(ArrayBeforeCall(recomposeThumbArgs))
+        assertNotSame(baseModifier, recomposeThumbArgs[3])
+        assertEquals(0x0000, recomposeThumbArgs[5])
+        assertSame("Independent recomposition must reuse exact cached draw proxy", firstProxy, FakeComposeDrawHooks.capturedProxies.last())
+
+        // 3. Simulate exception inside row — rowAfter must clear ThreadLocal so a subsequent unmapped thumb does not inherit stale ID.
+        val failState = rowBefore(ArrayBeforeCall(rowArgs))
+        rowAfter(ArrayAfterCall(rowArgs, RuntimeException("boom")), failState)
+        val unmappedArgs = arrayOf<Any?>("https://pbs.twimg.com/tweet_video_thumb/Unknown.jpg", "0:05", null, baseModifier, null, 0x0C00)
+        thumbBefore(ArrayBeforeCall(unmappedArgs))
+        assertSame("Unmapped thumbnail after cleaned ThreadLocal must not inherit previous video ID", baseModifier, unmappedArgs[3])
+        assertTrue(drawCalls.isEmpty())
+    }
+
+    private class FakeVideoModel(private val id: String) {
+        override fun toString() = "MediaContentVideo(mediaId=$id)"
+    }
+
+    private class FakeModifier(val label: String) : androidx.compose.ui.Modifier {
+        override fun <R> foldIn(initial: R, operation: (R, androidx.compose.ui.Modifier.Element) -> R): R = initial
+        override fun <R> foldOut(initial: R, operation: (androidx.compose.ui.Modifier.Element, R) -> R): R = initial
+        override fun any(predicate: (androidx.compose.ui.Modifier.Element) -> Boolean): Boolean = false
+        override fun all(predicate: (androidx.compose.ui.Modifier.Element) -> Boolean): Boolean = true
+    }
+
+    private object FakeProfileVideoComposables {
+        @JvmStatic
+        fun renderRow(
+            data: Any?,
+            sensitiveLabel: Any?,
+            onClick: () -> Unit,
+            modifier: androidx.compose.ui.Modifier,
+            composer: androidx.compose.runtime.Composer?,
+            changed: Int,
+        ) {}
+
+        @JvmStatic
+        fun renderThumb(
+            thumbnailUrl: String?,
+            durationString: String?,
+            sensitiveLabel: Any?,
+            modifier: androidx.compose.ui.Modifier,
+            composer: androidx.compose.runtime.Composer?,
+            changed: Int,
+        ) {}
+    }
+
+    private object FakeComposeDrawHooks {
+        val capturedProxies = mutableListOf<Any>()
+
+        @JvmStatic
+        fun drawWithContent(
+            modifier: androidx.compose.ui.Modifier,
+            onDraw: (Any?) -> Unit,
+        ): androidx.compose.ui.Modifier {
+            capturedProxies += onDraw
+            return FakeModifier("wrapped:${onDraw}")
+        }
+    }
+
+    private class FakeDrawScope {
+        fun drawContent() {}
+    }
+
+    private class ArrayBeforeCall(private val values: Array<Any?>) : BeforeCall {
+        override val thisObject: Any? = null
+        override val argCount: Int get() = values.size
+        override fun arg(index: Int): Any? = values[index]
+        override fun setArg(index: Int, value: Any?) { values[index] = value }
+        override fun returnEarly(value: Any?) {}
+    }
+
+    private class ArrayAfterCall(
+        private val values: Array<Any?>,
+        override val throwable: Throwable? = null,
+    ) : AfterCall {
+        override val thisObject: Any? = null
+        override val argCount: Int get() = values.size
+        override fun arg(index: Int): Any? = values[index]
+        override fun copyArgs(): Array<Any?> = values.copyOf()
+        override val result: Any? = null
+        override fun setResult(value: Any?) {}
+    }
+
+    private object FakeContextStub {
+        private val unsafeClass = Class.forName("sun.misc.Unsafe")
+        private val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        private val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        fun newContext(): android.content.Context = newApp()
+        fun newApp(): android.app.Application = allocate.invoke(unsafe, android.app.Application::class.java) as android.app.Application
+        fun newHandler(): android.os.Handler = allocate.invoke(unsafe, android.os.Handler::class.java) as android.os.Handler
+    }
 }

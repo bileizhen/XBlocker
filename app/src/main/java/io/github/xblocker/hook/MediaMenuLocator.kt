@@ -113,6 +113,8 @@ internal data class MediaMenuTargets(
     val mediaTrayActionCtor: String? = null,
     // Feed/profile media card overlay (draw-phase badge on saved media, zero slot-table changes).
     val mediaCardRenderer: String? = null,
+    val profileVideoRowRenderer: String? = null,
+    val profileVideoThumbnailRenderer: String? = null,
     val drawWithContent: String? = null,
     val drawContent: String? = null,
     val mutableIntStateCtor: String? = null,
@@ -128,7 +130,10 @@ internal data class MediaMenuTargets(
         .put("mediaPopup", mediaPopup).put("mediaTray", mediaTray)
         .put("mediaPopupRow", mediaPopupRow).put("mediaTrayRender", mediaTrayRender)
         .put("mediaTrayActionCtor", mediaTrayActionCtor)
-        .put("mediaCardRenderer", mediaCardRenderer).put("drawWithContent", drawWithContent)
+        .put("mediaCardRenderer", mediaCardRenderer)
+        .put("profileVideoRowRenderer", profileVideoRowRenderer)
+        .put("profileVideoThumbnailRenderer", profileVideoThumbnailRenderer)
+        .put("drawWithContent", drawWithContent)
         .put("drawContent", drawContent).put("mutableIntStateCtor", mutableIntStateCtor)
     fun capabilities() = linkedMapOf(
         "videoMenus" to (models.videoClasses.isNotEmpty() && models.variantClasses.isNotEmpty() && videoReady),
@@ -149,7 +154,7 @@ internal data class MediaMenuTargets(
         videoMenus.forEach { DexMethod(it).getMethodInstance(loader) }
         (videoTrays + videoRows).forEach { DexMethod(it).getMethodInstance(loader) }
         profile?.validate(loader)
-        (listOfNotNull(photoSheet, photoPopup, sheetRender, toImmutable, popupRow, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaCardRenderer, drawWithContent, drawContent) + legacyRows)
+        (listOfNotNull(photoSheet, photoPopup, sheetRender, toImmutable, popupRow, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaCardRenderer, profileVideoRowRenderer, profileVideoThumbnailRenderer, drawWithContent, drawContent) + legacyRows)
             .forEach { DexMethod(it).getMethodInstance(loader) }
         listOfNotNull(itemConstructor, iconConstructor, mediaTrayActionCtor, mutableIntStateCtor).forEach { DexMethod(it).getConstructorInstance(loader) }
         itemIdField?.let { DexField(it).getFieldInstance(loader) }
@@ -173,7 +178,8 @@ internal data class MediaMenuTargets(
                 j.optJSONObject("profile")?.let(ProfileMediaTargets::fromJson),
                 s("mediaMenuEnum"), s("mediaOptions"), s("mediaPopup"), s("mediaTray"),
                 s("mediaPopupRow"), s("mediaTrayRender"), s("mediaTrayActionCtor"),
-                s("mediaCardRenderer"), s("drawWithContent"), s("drawContent"), s("mutableIntStateCtor"))
+                s("mediaCardRenderer"), s("profileVideoRowRenderer"), s("profileVideoThumbnailRenderer"),
+                s("drawWithContent"), s("drawContent"), s("mutableIntStateCtor"))
         }
     }
 }
@@ -182,7 +188,7 @@ internal data class MediaMenuResolution(val targets: MediaMenuTargets?, val repo
 
 /** Discovers behavior and shapes, not obfuscated names or a host-version allowlist. */
 internal object MediaMenuLocator {
-    private const val SCHEMA = 17
+    private const val SCHEMA = 18
     private const val PREFS = "xblocker_media_dexkit"
     private const val COMPOSER = "androidx.compose.runtime.Composer"
     private const val MODIFIER = "androidx.compose.ui.Modifier"
@@ -367,9 +373,39 @@ internal object MediaMenuLocator {
                     COMPOSER in m.paramTypeNames
             }.distinctBy { it.descriptor }.unique()
         }
+        // Profile → Videos tab renders horizontal video rows directly with Coil3 instead of
+        // mediaCardRenderer: VideoRowData(postId=...) -> row composable -> thumbnail composable.
+        val videoRowData = anchored("VideoRowData(postId=").singleOrNull()?.declaredClass
+        val profileVideoRowMethod = videoRowData?.let { rowData ->
+            methods(listOf(rowData.name, null, F0, MODIFIER, COMPOSER, "int")).singleOrNull()
+                ?: bridges.flatMap { b ->
+                    b.findMethod {
+                        searchPackages("com.x.profile")
+                        matcher {
+                            modifiers(Modifier.STATIC)
+                            returnType = "void"
+                            paramCount(5..10)
+                        }
+                    }
+                }.filter { m ->
+                    rowData.name in m.paramTypeNames &&
+                        MODIFIER in m.paramTypeNames &&
+                        COMPOSER in m.paramTypeNames
+                }.distinctBy { it.descriptor }.singleOrNull()
+        }
+        val profileVideoRowRenderer = profileVideoRowMethod?.descriptor
+        val profileVideoThumbnailRenderer = profileVideoRowMethod?.invokes
+            ?.filter { m ->
+                Modifier.isStatic(m.modifiers) &&
+                    m.returnTypeName == "void" &&
+                    m.declaredClassName == profileVideoRowMethod.declaredClassName &&
+                    m.paramTypeNames.take(2) == listOf("java.lang.String", "java.lang.String") &&
+                    MODIFIER in m.paramTypeNames &&
+                    COMPOSER in m.paramTypeNames
+            }?.distinctBy { it.descriptor }?.singleOrNull()?.descriptor
         var drawWithContent: String? = null
         var drawContent: String? = null
-        if (mediaCardRenderer != null) {
+        if (mediaCardRenderer != null || profileVideoThumbnailRenderer != null) {
             val drawCandidates = bridges.flatMap { b -> b.findMethod {
                 searchPackages("androidx.compose.ui.draw")
                 matcher {
@@ -552,7 +588,7 @@ internal object MediaMenuLocator {
                 profileOperationQueryId, profilePostsOperation?.declaredClassName,
                 profilePostsOperation?.name, profilePostsQueryId)
         } else null
-        return MediaMenuTargets(models, videos, photoSheet, popup, render?.descriptor, ctor?.descriptor, id, immutable, iconCtor, row, enums, legacyRows, downloadIcon, trays, rows, profile, mediaMenuEnum, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaTrayActionCtor, mediaCardRenderer, drawWithContent, drawContent, mutableIntStateCtor)
+        return MediaMenuTargets(models, videos, photoSheet, popup, render?.descriptor, ctor?.descriptor, id, immutable, iconCtor, row, enums, legacyRows, downloadIcon, trays, rows, profile, mediaMenuEnum, mediaOptions, mediaPopup, mediaTray, mediaPopupRow, mediaTrayRender, mediaTrayActionCtor, mediaCardRenderer, profileVideoRowRenderer, profileVideoThumbnailRenderer, drawWithContent, drawContent, mutableIntStateCtor)
     }
 
     private fun fingerprint(paths: List<String>, host: String): String {

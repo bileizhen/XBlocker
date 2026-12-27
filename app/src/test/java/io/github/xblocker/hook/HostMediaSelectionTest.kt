@@ -230,6 +230,94 @@ class HostMediaSelectionTest {
         assertEquals(listOf("image", "image", "video"), ctx.items.map { it.type })
     }
 
+    @Test fun findVideoRowMediaIdPrefersOwningCanonicalPostPlayableMediaOverMixedPhotoOrQuotedVideo() {
+        val author = com.x.media.FakeUser("1534960200116908032", "kotomi0km", "空明kotomi")
+        val photo = Image("2135276735294000001", "https://pbs.twimg.com/media/Photo.jpg")
+        val ownVideo = Video("2135276735294062592", photo, listOf(VariantModel("video/mp4", 2000, "https://video.twimg.com/v.mp4")), "2135276735294062592")
+        val quotedVideo = Video("2199999999999999999", null, listOf(VariantModel("video/mp4", 2000, "https://video.twimg.com/q.mp4")), "2199999999999999999")
+
+        val quotedContextual = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("2199999999999999999", listOf(quotedVideo), author),
+        )
+        val outerContextual = com.x.media.FakeContextualPost(
+            com.x.media.FakeCanonicalPost("2135276735294062592", listOf(photo, ownVideo), author),
+            quotedPost = quotedContextual,
+        )
+        val presenter = com.x.media.FakeProfileVideoRowPresenter(
+            depA = com.x.media.buildHeavyDiTree(3),
+            contextualPost = outerContextual,
+            depB = com.x.media.buildHeavyDiTree(3),
+        )
+        val onClick = com.x.media.FakeOnClickCapture(presenter)
+        val rowData = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2135276735294062592"),
+            text = "cosplay clip, thumbnailUrl=https://pbs.twimg.com/ext_tw_video_thumb/999999/pu/img/fake.jpg",
+            mediaEntities = listOf(
+                com.x.media.FakeMediaEntity("2135276735294000001"),
+                com.x.media.FakeMediaEntity("2135276735294062592"),
+            ),
+            thumbnailUrl = "https://pbs.twimg.com/media/CustomPoster.jpg",
+        )
+
+        assertEquals("2135276735294062592", HostMediaSelection.findVideoRowMediaId(rowData, onClick, schema()))
+    }
+
+    @Test fun findVideoRowMediaIdHandlesGifAndThumbnailOrSingleEntityFallbacksWithoutGuessingMixedEntities() {
+        val author = com.x.media.FakeUser("1534960200116908032", "kotomi0km", "空明kotomi")
+        val gif = Gif("2130288201638326272", listOf(VariantModel("video/mp4", null, "https://video.twimg.com/g.mp4")))
+        val presenter = com.x.media.FakeProfileVideoRowPresenter(
+            depA = Any(),
+            contextualPost = com.x.media.FakeContextualPost(
+                com.x.media.FakeCanonicalPost("2130288201638326272", listOf(gif), author),
+            ),
+            depB = Any(),
+        )
+        val gifRow = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2130288201638326272"),
+            text = "gif",
+            mediaEntities = emptyList(),
+            thumbnailUrl = "https://pbs.twimg.com/tweet_video_thumb/AbCdEf.jpg",
+        )
+        assertEquals("2130288201638326272", HostMediaSelection.findVideoRowMediaId(gifRow, com.x.media.FakeOnClickCapture(presenter), schema()))
+
+        // Thumbnail URL fallback (ext_tw_video_thumb and amplify_video_thumb)
+        assertEquals(
+            "2126688304192278528",
+            HostMediaSelection.extractVideoMediaIdFromThumbnailUrl("https://pbs.twimg.com/ext_tw_video_thumb/2126688304192278528/pu/img/xyz.jpg?name=small"),
+        )
+        assertEquals(
+            "2135276735294062592",
+            HostMediaSelection.extractVideoMediaIdFromThumbnailUrl("https://pbs.twimg.com/amplify_video_thumb/2135276735294062592/img/abc.jpg"),
+        )
+        assertNull(HostMediaSelection.extractVideoMediaIdFromThumbnailUrl("https://pbs.twimg.com/tweet_video_thumb/AbCdEf.jpg"))
+
+        val thumbFallbackRow = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2126688304192278528"),
+            text = "video",
+            mediaEntities = listOf(com.x.media.FakeMediaEntity("111"), com.x.media.FakeMediaEntity("2126688304192278528")),
+            thumbnailUrl = "https://pbs.twimg.com/ext_tw_video_thumb/2126688304192278528/pu/img/xyz.jpg",
+        )
+        assertEquals("2126688304192278528", HostMediaSelection.findVideoRowMediaId(thumbFallbackRow, null, schema()))
+
+        // Single MediaEntity fallback when thumbnail is a custom pbs.twimg.com/media URL
+        val singleEntityRow = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2135276735294062592"),
+            text = "custom poster",
+            mediaEntities = listOf(com.x.media.FakeMediaEntity("2135276735294062592")),
+            thumbnailUrl = "https://pbs.twimg.com/media/CustomPoster.jpg",
+        )
+        assertEquals("2135276735294062592", HostMediaSelection.findVideoRowMediaId(singleEntityRow, null, schema()))
+
+        // Ambiguous multi-entity post with custom poster and no presenter fails closed
+        val ambiguousRow = com.x.media.FakeVideoRowData(
+            postId = com.x.media.FakePostIdentifier("2135276735294062592"),
+            text = "mixed",
+            mediaEntities = listOf(com.x.media.FakeMediaEntity("111"), com.x.media.FakeMediaEntity("222")),
+            thumbnailUrl = "https://pbs.twimg.com/media/CustomPoster.jpg",
+        )
+        assertNull(HostMediaSelection.findVideoRowMediaId(ambiguousRow, null, schema()))
+    }
+
     private fun schema(): MediaModelSchema = MediaModelSchema(
         listOf(spec(Image::class.java, "image", "MediaContentImage("), spec(Video::class.java, "video", "MediaContentVideo("),
             spec(Gif::class.java, "gif", "MediaContentGif(")), listOf(spec(VariantModel::class.java, "variant", "MediaVariant(")))

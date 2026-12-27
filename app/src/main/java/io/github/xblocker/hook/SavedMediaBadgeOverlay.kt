@@ -19,6 +19,8 @@ import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -198,6 +200,9 @@ internal class SavedMediaBadgeOverlay(
         onError = ::logOnce,
     )
     private val drawProxies = ConcurrentHashMap<String, Any>()
+    private val videoRowMediaIdCache = Collections.synchronizedMap(WeakHashMap<Any, String>())
+    private val videoRowThumbMediaIds = ConcurrentHashMap<String, String>()
+    private val activeVideoRowMediaIds = ThreadLocal<ArrayDeque<String?>>()
     private val revisionCounter = AtomicInteger(0)
     @Volatile private var loggedError = false
 
@@ -258,17 +263,11 @@ internal class SavedMediaBadgeOverlay(
     private lateinit var drawContentMethod: Method
 
     fun install(): Boolean {
-        val rendererDesc = targets.mediaCardRenderer ?: return false
         val drawWithContentDesc = targets.drawWithContent ?: return false
         val drawContentDesc = targets.drawContent ?: return false
 
-        val renderer = runCatching { DexMethod(rendererDesc).getMethodInstance(loader) }.getOrNull() ?: return false
         drawWithContentMethod = runCatching { DexMethod(drawWithContentDesc).getMethodInstance(loader) }.getOrNull() ?: return false
         drawContentMethod = runCatching { DexMethod(drawContentDesc).getMethodInstance(loader) }.getOrNull() ?: return false
-
-        val modifierIndex = renderer.parameterTypes.indexOfFirst { it.name == "androidx.compose.ui.Modifier" }
-        val composerIndex = renderer.parameterTypes.indexOfFirst { it.name == "androidx.compose.runtime.Composer" }
-        if (modifierIndex < 0 || composerIndex < 0) return false
 
         val emptyModifier = targets.profile?.emptyModifier?.let { desc ->
             runCatching { DexField(desc).getFieldInstance(loader).apply { isAccessible = true }.get(null) }.getOrNull()
@@ -285,39 +284,148 @@ internal class SavedMediaBadgeOverlay(
             }
         }
 
-        bridge.hookBefore(renderer) { p ->
-            runCatching {
-                val mediaObj = p.argOrNull(0) ?: return@runCatching
-                val mediaId = HostMediaSelection.mediaIdOf(mediaObj, targets.models) ?: return@runCatching
-                val isVideo = HostMediaSelection.isVideoModel(mediaObj, targets.models)
-                val rawModifier = p.argOrNull(modifierIndex)
-                val baseModifier = rawModifier ?: emptyModifier ?: return@runCatching
-                val proxy = drawProxyFor(mediaId, isVideo)
-                p.setArg(modifierIndex, drawWithContentMethod.invoke(null, baseModifier, proxy))
-                // Clear Compose changed flags for modifierIndex so composer.changed(modifier) runs dynamically.
-                val changedArgIndex = composerIndex + 1 + (modifierIndex / 10)
-                val shift = (modifierIndex % 10) * 3 + 1
-                if (changedArgIndex < p.argCount) {
-                    (p.arg(changedArgIndex) as? Int)?.let { flags ->
-                        p.setArg(changedArgIndex, flags and (0x7 shl shift).inv())
-                    }
+        var installedAny = false
+
+        val rendererDesc = targets.mediaCardRenderer
+        val renderer = rendererDesc?.let { runCatching { DexMethod(it).getMethodInstance(loader) }.getOrNull() }
+        if (renderer != null) {
+            val modifierIndex = renderer.parameterTypes.indexOfFirst { it.name == "androidx.compose.ui.Modifier" }
+            val composerIndex = renderer.parameterTypes.indexOfFirst { it.name == "androidx.compose.runtime.Composer" }
+            if (modifierIndex >= 0 && composerIndex >= 0) {
+                bridge.hookBefore(renderer) { p ->
+                    runCatching {
+                        val mediaObj = p.argOrNull(0) ?: return@runCatching
+                        val mediaId = HostMediaSelection.mediaIdOf(mediaObj, targets.models) ?: return@runCatching
+                        val isVideo = HostMediaSelection.isVideoModel(mediaObj, targets.models)
+                        wrapModifierArg(p, modifierIndex, composerIndex, emptyModifier, mediaId, reserveMuteSpace = isVideo)
+                    }.onFailure(::logOnce)
                 }
-                // If modifier was omitted via defaultMask, clear its default bit so our modifier isn't overwritten.
-                if (rawModifier == null && modifierIndex < 31 && p.argCount > composerIndex + 2) {
-                    val defaultIndex = p.argCount - 1
-                    (p.arg(defaultIndex) as? Int)?.let { mask ->
-                        p.setArg(defaultIndex, mask and (1 shl modifierIndex).inv())
-                    }
+                installedAny = true
+                if (BuildConfig.DEBUG) {
+                    bridge.log("XBlocker.Media: saved badge overlay hooked $rendererDesc")
                 }
-            }.onFailure(::logOnce)
+            }
         }
+
+        val videoRowDesc = targets.profileVideoRowRenderer
+        val videoThumbDesc = targets.profileVideoThumbnailRenderer
+        val videoRowMethod = videoRowDesc?.let { runCatching { DexMethod(it).getMethodInstance(loader) }.getOrNull() }
+        val videoThumbMethod = videoThumbDesc?.let { runCatching { DexMethod(it).getMethodInstance(loader) }.getOrNull() }
+        if (videoRowMethod != null && videoThumbMethod != null) {
+            val thumbModifierIndex = videoThumbMethod.parameterTypes.indexOfFirst { it.name == "androidx.compose.ui.Modifier" }
+            val thumbComposerIndex = videoThumbMethod.parameterTypes.indexOfFirst { it.name == "androidx.compose.runtime.Composer" }
+            if (thumbModifierIndex >= 0 && thumbComposerIndex >= 0) {
+                val rowDataIndex = videoRowMethod.parameterTypes.indexOfFirst {
+                    !it.isPrimitive &&
+                        it.name != "kotlin.jvm.functions.Function0" &&
+                        !it.name.startsWith("androidx.compose.") &&
+                        !it.name.startsWith("com.x.models.text.")
+                }.takeIf { it >= 0 } ?: 0
+                val onClickIndex = videoRowMethod.parameterTypes.indexOfFirst { it.name == "kotlin.jvm.functions.Function0" }
+                bridge.hookBeforeAfter(
+                    videoRowMethod,
+                    onBefore = { p ->
+                        val mediaId = runCatching {
+                            val rowData = p.argOrNull(rowDataIndex)
+                            val onClick = if (onClickIndex >= 0) p.argOrNull(onClickIndex) else null
+                            resolveVideoRowMediaId(rowData, onClick)
+                        }.onFailure(::logOnce).getOrNull()
+                        val stack = activeVideoRowMediaIds.get()
+                            ?: ArrayDeque<String?>().also(activeVideoRowMediaIds::set)
+                        stack.addLast(mediaId)
+                        true
+                    },
+                    onAfter = { _, state ->
+                        if (state == true) {
+                            val stack = activeVideoRowMediaIds.get()
+                            if (stack != null) {
+                                if (stack.isNotEmpty()) stack.removeLast()
+                                if (stack.isEmpty()) activeVideoRowMediaIds.remove()
+                            }
+                        }
+                    },
+                )
+                bridge.hookBefore(videoThumbMethod) { p ->
+                    runCatching {
+                        val thumbnailUrl = p.argOrNull(0) as? String
+                        val activeId = activeVideoRowMediaIds.get()?.lastOrNull()
+                        val mediaId = if (activeId != null) {
+                            if (!thumbnailUrl.isNullOrEmpty()) {
+                                if (videoRowThumbMediaIds.size > 512) videoRowThumbMediaIds.clear()
+                                videoRowThumbMediaIds[thumbnailUrl] = activeId
+                            }
+                            activeId
+                        } else {
+                            thumbnailUrl?.let { videoRowThumbMediaIds[it] }
+                                ?: HostMediaSelection.extractVideoMediaIdFromThumbnailUrl(thumbnailUrl)
+                        } ?: return@runCatching
+                        wrapModifierArg(
+                            p = p,
+                            modifierIndex = thumbModifierIndex,
+                            composerIndex = thumbComposerIndex,
+                            emptyModifier = emptyModifier,
+                            mediaId = mediaId,
+                            reserveMuteSpace = false,
+                        )
+                    }.onFailure(::logOnce)
+                }
+                installedAny = true
+                if (BuildConfig.DEBUG) {
+                    bridge.log("XBlocker.Media: saved badge overlay hooked profile video row $videoThumbDesc")
+                }
+            }
+        }
+
+        if (!installedAny) return false
 
         // Initial zero-wakeup load from L0 remote file / X-local atomic cache.
         index.refresh(provider = savedMediaIdsProvider, persistToLocal = false)
-        if (BuildConfig.DEBUG) {
-            bridge.log("XBlocker.Media: saved badge overlay hooked $rendererDesc")
-        }
         return true
+    }
+
+    private fun resolveVideoRowMediaId(rowData: Any?, onClick: Any?): String? {
+        if (rowData != null) {
+            runCatching { videoRowMediaIdCache[rowData] }.getOrNull()?.let { return it }
+        }
+        val mediaId = HostMediaSelection.findVideoRowMediaId(rowData, onClick, targets.models)
+        if (mediaId != null && rowData != null) {
+            runCatching {
+                synchronized(videoRowMediaIdCache) {
+                    if (videoRowMediaIdCache.size > 512) videoRowMediaIdCache.clear()
+                    videoRowMediaIdCache[rowData] = mediaId
+                }
+            }
+        }
+        return mediaId
+    }
+
+    private fun wrapModifierArg(
+        p: BeforeCall,
+        modifierIndex: Int,
+        composerIndex: Int,
+        emptyModifier: Any?,
+        mediaId: String,
+        reserveMuteSpace: Boolean,
+    ) {
+        val rawModifier = p.argOrNull(modifierIndex)
+        val baseModifier = rawModifier ?: emptyModifier ?: return
+        val proxy = drawProxyFor(mediaId, reserveMuteSpace)
+        p.setArg(modifierIndex, drawWithContentMethod.invoke(null, baseModifier, proxy))
+        // Clear Compose changed flags for modifierIndex so composer.changed(modifier) runs dynamically.
+        val changedArgIndex = composerIndex + 1 + (modifierIndex / 10)
+        val shift = (modifierIndex % 10) * 3 + 1
+        if (changedArgIndex < p.argCount) {
+            (p.arg(changedArgIndex) as? Int)?.let { flags ->
+                p.setArg(changedArgIndex, flags and (0x7 shl shift).inv())
+            }
+        }
+        // If modifier was omitted via defaultMask, clear its default bit so our modifier isn't overwritten.
+        if (rawModifier == null && modifierIndex < 31 && p.argCount > composerIndex + 2) {
+            val defaultIndex = p.argCount - 1
+            (p.arg(defaultIndex) as? Int)?.let { mask ->
+                p.setArg(defaultIndex, mask and (1 shl modifierIndex).inv())
+            }
+        }
     }
 
     /** Immediately marks a user-downloaded media ID in memory and persists it to X-local cache. */
@@ -352,8 +460,8 @@ internal class SavedMediaBadgeOverlay(
         runCatching { getter.invoke(state) }
     }
 
-    private fun drawProxyFor(mediaId: String, isVideo: Boolean): Any {
-        val key = if (isVideo) "$mediaId:v" else mediaId
+    private fun drawProxyFor(mediaId: String, reserveMuteSpace: Boolean): Any {
+        val key = if (reserveMuteSpace) "$mediaId:m" else mediaId
         drawProxies[key]?.let { return it }
         if (drawProxies.size > 512) drawProxies.clear()
         val proxy = Proxy.newProxyInstance(loader, arrayOf(function1), object : InvocationHandler {
@@ -367,7 +475,7 @@ internal class SavedMediaBadgeOverlay(
                         drawContentMethod.invoke(scope)
                         observeRevision()
                         if (index.contains(mediaId)) {
-                            runCatching { drawBadge(scope, isVideo) }.onFailure(::logOnce)
+                            runCatching { drawBadge(scope, reserveMuteSpace) }.onFailure(::logOnce)
                         }
                     }
                     unit
@@ -378,7 +486,7 @@ internal class SavedMediaBadgeOverlay(
         return drawProxies.putIfAbsent(key, proxy) ?: proxy
     }
 
-    private fun drawBadge(scope: Any, isVideo: Boolean) {
+    private fun drawBadge(scope: Any, reserveMuteSpace: Boolean) {
         if (!scopeFieldsResolved) resolveScopeFields(scope)
         val canvasDrawScope = canvasDrawScopeField?.get(scope) ?: return
         val drawParams = drawParamsField?.get(canvasDrawScope) ?: return
@@ -398,7 +506,7 @@ internal class SavedMediaBadgeOverlay(
             if (width < 136f * d) {
                 drawCompactBadge(androidCanvas, width, height, d)
             } else {
-                drawPillBadge(androidCanvas, width, height, d, isVideo)
+                drawPillBadge(androidCanvas, width, height, d, reserveMuteSpace)
             }
         } finally {
             androidCanvas.restore()
@@ -417,11 +525,11 @@ internal class SavedMediaBadgeOverlay(
         drawCheckmark(canvas, cx, cy, innerR)
     }
 
-    private fun drawPillBadge(canvas: Canvas, width: Float, height: Float, d: Float, isVideo: Boolean) {
+    private fun drawPillBadge(canvas: Canvas, width: Float, height: Float, d: Float, reserveMuteSpace: Boolean) {
         val label = if (chinese()) "已保存" else "Saved"
         val marginBottom = 8f * d
         // Leave space for X's bottom-right mute button on wider feed video cards.
-        val marginRight = if (isVideo && width >= 170f * d) 44f * d else 8f * d
+        val marginRight = if (reserveMuteSpace && width >= 170f * d) 44f * d else 8f * d
         val pillH = 22f * d
         val iconD = 13.5f * d
         val padL = 4.5f * d

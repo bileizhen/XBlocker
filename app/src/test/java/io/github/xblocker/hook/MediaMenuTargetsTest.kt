@@ -97,8 +97,18 @@ class MediaMenuTargetsTest {
             mediaPopupRow = "Lcom/x/ui/common/ports/menu/c;->a(Ljava/lang/String;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Lcom/x/icons/b;ZLandroidx/compose/ui/graphics/z;ZZZZLjava/lang/String;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;III)V",
             mediaTrayRender = "Lcom/x/ui/immersive/chrome/v2;->a(Lkotlin/jvm/functions/Function0;Ljava/util/List;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;II)V",
             mediaTrayActionCtor = "Lcom/x/ui/immersive/chrome/o2;-><init>(Lcom/x/icons/b;Ljava/lang/String;Lkotlin/jvm/functions/Function0;)V",
+            profileVideoRowRenderer = "Lcom/x/profile/timeline/v;->c(Lcom/x/profile/timeline/z;Lcom/x/models/text/j0;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;I)V",
+            profileVideoThumbnailRenderer = "Lcom/x/profile/timeline/v;->b(Ljava/lang/String;Ljava/lang/String;Lcom/x/models/text/j0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;I)V",
         )
         assertEquals(unified1254, MediaMenuTargets.fromJson(unified1254.toJson()))
+        assertEquals(
+            "Lcom/x/profile/timeline/v;->c(Lcom/x/profile/timeline/z;Lcom/x/models/text/j0;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;I)V",
+            MediaMenuTargets.fromJson(unified1254.toJson()).profileVideoRowRenderer,
+        )
+        assertEquals(
+            "Lcom/x/profile/timeline/v;->b(Ljava/lang/String;Ljava/lang/String;Lcom/x/models/text/j0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;I)V",
+            MediaMenuTargets.fromJson(unified1254.toJson()).profileVideoThumbnailRenderer,
+        )
         assertTrue(unified1254.mediaMenuReady)
         assertTrue(unified1254.photoReady)
         assertTrue(unified1254.videoReady)
@@ -110,6 +120,6 @@ class MediaMenuTargetsTest {
         assertEquals(true, capabilities["sheetRender"])
         assertEquals(true, capabilities["mediaModels"])
         val schemaField = MediaMenuLocator::class.java.getDeclaredField("SCHEMA").apply { isAccessible = true }
-        assertTrue("SCHEMA must be bumped past 16 to invalidate cached 12.54 partial scans", schemaField.getInt(null) >= 17)
+        assertTrue("SCHEMA must be bumped past 17 to invalidate cached scans without profile video row targets", schemaField.getInt(null) >= 18)
     }
 }
