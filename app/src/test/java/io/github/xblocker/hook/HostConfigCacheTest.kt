@@ -401,6 +401,14 @@ class HostConfigCacheTest {
         // L2 disk cache must NEVER persist pullSecret!
         val diskJson = JSONObject(cacheFile.readText())
         assertFalse("L2 config_cache.json must strip pullSecret", diskJson.has("pullSecret"))
+
+        // Second foreground resume while RemotePreferences is STILL frozen at old inst-1/secret-1
+        // must NOT revert cachedPullSecret back to the stale secret!
+        val readsBeforeSecondResume = remote.readFileCalls
+        loader.onForegroundResume()
+        while (deferredTasks.isNotEmpty()) deferredTasks.removeAt(0).run()
+        assertEquals("2nd resume must not re-read unchanged config_1.json", readsBeforeSecondResume, remote.readFileCalls)
+        assertEquals("2nd resume must keep healed pullSecret instead of reverting to frozen RemotePreferences", "secret-2-after-wipe", loader.pullSecret())
     }
 
     @Test fun firstRemoteSyncAfterXLaunchSelfHealsEmptyPullSecretAndStripsFromL2Cache() {

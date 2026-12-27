@@ -307,7 +307,6 @@ internal class RemoteConfigLoader(
         ioExecutor.execute {
             try {
                 while (configReloadDirty.getAndSet(false)) {
-                    refreshPullSecretLocked(changedPrefs)
                     val envelope = readRemoteConfigEnvelope(changedPrefs)
                     if (envelope != null) {
                         maybeUpdatePullSecretFromEnvelope(envelope)
@@ -316,6 +315,7 @@ internal class RemoteConfigLoader(
                             persistToCache = true,
                         )
                     }
+                    refreshPullSecretLocked(changedPrefs)
                 }
             } finally {
                 configReloadRunning.set(false)
@@ -354,8 +354,20 @@ internal class RemoteConfigLoader(
 
     private fun refreshPullSecretLocked(prefs: SharedPreferences?) {
         val secret = prefs?.safeGetString(RemoteConfigContract.KEY_PULL_SECRET).orEmpty()
-        if (secret.isNotEmpty()) {
-            cachedPullSecret = secret
+        if (secret.isEmpty()) return
+        val prefInstance = prefs?.safeGetString(RemoteConfigContract.KEY_INSTANCE_ID)?.takeIf { it.isNotBlank() }
+        val prefRev = prefs?.safeGetLong(RemoteConfigContract.KEY_REVISION, -1L) ?: -1L
+        synchronized(configLock) {
+            val current = appliedVersion
+            if (cachedPullSecret.isEmpty() || current == null || current.isLegacy) {
+                cachedPullSecret = secret
+                return
+            }
+            // Never let a frozen/stale RemotePreferences snapshot (from a dropped oneway callback)
+            // overwrite a pullSecret already healed from a newer config_<rev>.json.
+            if (prefInstance != null && prefRev >= 0L && prefInstance == current.instanceId && prefRev >= current.revision) {
+                cachedPullSecret = secret
+            }
         }
     }
 
