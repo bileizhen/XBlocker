@@ -7,13 +7,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Process
 import dalvik.system.DexFile
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
-import io.github.xblocker.core.ConfigCodec
 import io.github.xblocker.BuildConfig
+import io.github.xblocker.core.ConfigCodec
 import io.github.xblocker.core.GraphQlResponseFilter
 import io.github.xblocker.core.ReplayInput
 import io.github.xblocker.core.RuleEngine
@@ -21,9 +16,12 @@ import io.github.xblocker.core.TimelineFilter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
+import java.lang.reflect.Executable
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -42,63 +40,69 @@ private fun sendMarker(context: Context, payload: JSONObject) {
     }
 }
 
-class XHook : IXposedHookLoadPackage {
-    override fun handleLoadPackage(param: XC_LoadPackage.LoadPackageParam) {
-        handlePackage(param.packageName, param.processName, param.classLoader)
-    }
+internal object XHook {
+    private val started = AtomicBoolean(false)
+    private val markedSystemProcess = AtomicBoolean(false)
 
-    internal fun handlePackage(packageName: String, processName: String, classLoader: ClassLoader) {
+    fun handlePackage(bridge: HookBridge, packageName: String, classLoader: ClassLoader, processName: String) {
         if (packageName in OplusFluidCloudHook.TARGET_PACKAGES) {
-            runCatching { OplusFluidCloudHook.install(packageName, classLoader) }
+            runCatching { OplusFluidCloudHook.install(bridge, packageName, classLoader) }
                 .onFailure {
-                    XposedBridge.log("XBlocker.FluidCloud: initialization failed: ${it.javaClass.simpleName}")
+                    bridge.log("XBlocker.FluidCloud: initialization failed: ${it.javaClass.simpleName}")
                 }
-            markSystemProcess(packageName, processName)
+            markSystemProcess(bridge, packageName, processName)
         }
         if (packageName == "com.android.systemui" && processName == packageName) {
-            runCatching { XiaomiFocusHook.install(classLoader) }.onFailure {
-                XposedBridge.log("XBlocker.Focus: initialization failed: ${it.javaClass.simpleName}")
+            runCatching { XiaomiFocusHook.install(bridge, classLoader) }.onFailure {
+                bridge.log("XBlocker.Focus: initialization failed: ${it.javaClass.simpleName}")
             }
             return
         }
         if (packageName != "com.twitter.android" || processName != packageName) return
         fun start(app: Application, context: Context) {
-            if (BuildConfig.FPA_COMPAT && !fpaStarted.compareAndSet(false, true)) return
-            runCatching { Runtime(context, app, classLoader).start() }.onFailure {
-                XposedBridge.log("XBlocker: initialization failed: ${it.javaClass.simpleName}")
+            if (!started.compareAndSet(false, true)) return
+            runCatching { Runtime(bridge, context, app, classLoader).start() }.onFailure {
+                bridge.log("XBlocker: initialization failed: ${it.javaClass.simpleName}")
                 sendMarker(context, JSONObject().put("phase", "init-failed")
                     .put("error", "${it.javaClass.simpleName}: ${it.message?.take(160)}"))
             }
         }
-        XposedHelpers.findAndHookMethod(Application::class.java, "attach", Context::class.java, object : XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) {
-                start(p.thisObject as Application, p.args[0] as Context)
-            }
-        })
+        val attachMethod = Reflect.declaredMethod(Application::class.java, "attach", Context::class.java)
+        bridge.hookAfter(attachMethod) { p ->
+            val app = p.thisObject as? Application ?: return@hookAfter
+            val ctx = p.arg(0) as? Context ?: return@hookAfter
+            start(app, ctx)
+        }
         // Some embedded loaders deliver loadPackage after the host has already attached.
-        if (BuildConfig.FPA_COMPAT) runCatching {
-            XposedHelpers.callStaticMethod(XposedHelpers.findClass("android.app.ActivityThread", null), "currentApplication") as? Application
-        }.getOrNull()?.takeIf { it.packageName == packageName && it.baseContext != null }?.let { start(it, it.baseContext) }
+        if (BuildConfig.FPA_COMPAT) {
+            Reflect.currentApplication()
+                ?.takeIf { it.packageName == packageName && it.baseContext != null }
+                ?.let { start(it, it.baseContext) }
+        }
     }
-
-    companion object { private val fpaStarted = java.util.concurrent.atomic.AtomicBoolean(false) }
 
     /**
      * Reports that this system-side scope is actually active, so the module app can tell a
      * missing scope from an enabled one and only prompt when needed. Sent once per process
      * start through the marker broadcast, which wakes the app if it is not running.
      */
-    private fun markSystemProcess(packageName: String, processName: String) {
+    private fun markSystemProcess(bridge: HookBridge, packageName: String, processName: String) {
         if (processName != packageName) return
-        XposedHelpers.findAndHookMethod(Application::class.java, "attach", Context::class.java, object : XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) {
-                sendMarker(p.args[0] as Context, JSONObject().put("phase", "hook@$packageName"))
-            }
-        })
+        if (!markedSystemProcess.compareAndSet(false, true)) return
+        val attachMethod = Reflect.declaredMethod(Application::class.java, "attach", Context::class.java)
+        bridge.hookAfter(attachMethod) { p ->
+            val ctx = p.arg(0) as? Context ?: return@hookAfter
+            sendMarker(ctx, JSONObject().put("phase", "hook@$packageName"))
+        }
     }
 
-    private class Runtime(private val context: Context, private val app: Application, private val loader: ClassLoader) {
-        private val bridge = Uri.parse("content://io.github.bileizhen.xblocker.bridge")
+    private class Runtime(
+        private val hookBridge: HookBridge,
+        private val context: Context,
+        private val app: Application,
+        private val loader: ClassLoader,
+    ) {
+        private val providerUri = Uri.parse("content://io.github.bileizhen.xblocker.bridge")
         private val queue = ConcurrentLinkedQueue<JSONObject>()
         private val responses = AtomicLong()
         private val seen = AtomicLong()
@@ -122,7 +126,6 @@ class XHook : IXposedHookLoadPackage {
         @Volatile private var error = ""
         private var lastBridgeLog = 0L
         @Volatile private var prefsFallbackLogged = false
-        private val prefsFailureLogged = java.util.concurrent.atomic.AtomicBoolean(false)
         private val resumed = java.util.concurrent.atomic.AtomicInteger()
         private val fgReportTicket = AtomicLong()
         private val bridgeExecutor = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "XBlocker-bridge").apply { isDaemon = true } }
@@ -131,15 +134,15 @@ class XHook : IXposedHookLoadPackage {
         fun start() {
             // Load the existing switch before SSP policy decisions during host startup.
             if (BuildConfig.FPA_COMPAT) {
-                val snapshot = runCatching { context.contentResolver.call(bridge, "snapshot", null, null)?.getString("json") }.getOrNull()
+                val snapshot = runCatching { context.contentResolver.call(providerUri, "snapshot", null, null)?.getString("json") }.getOrNull()
                 runCatching { applySnapshot(snapshot ?: hostConfig?.read() ?: JSONObject()
                     .put("settings", ConfigCodec.encode(io.github.xblocker.core.FilterSettings()))
                     .put("cloud", EmbeddedModule.keywords(context)).toString()) }
-                    .onFailure { XposedBridge.log("XBlocker.FPA: configuration unavailable: ${it.message}") }
+                    .onFailure { hookBridge.log("XBlocker.FPA: configuration unavailable: ${it.message}") }
             } else runCatching { applySnapshot(prefsSnapshot()) }
             // Install before Application.attach returns so first-page requests and cached states
             // cannot race an asynchronous scan. Discovery is fingerprint-cached after this update.
-            runCatching { SspAdHook(context, loader, { SspSlotPolicy.enabled(enabled, blockPromoted) }) { id ->
+            runCatching { SspAdHook(hookBridge, context, loader, { SspSlotPolicy.enabled(enabled, blockPromoted) }) { id ->
                     if (sspSlotLedger.record(id)) {
                         sspBlocked.incrementAndGet()
                         filtered.incrementAndGet()
@@ -149,9 +152,9 @@ class XHook : IXposedHookLoadPackage {
                             .put("reason", "视频广告").put("category", "视频广告").put("rule", "SSP:immersive-slot"))
                     }
             }.also { sspAds = it }.install() }
-                .onFailure { XposedBridge.log("XBlocker.SSP: initialization skipped: ${it.javaClass.simpleName}") }
-            Thread({ runCatching { MediaDownloadHook(context, loader) { profileDownloadIncludeReposts }.also { mediaDownload = it }.install() }
-                .onFailure { XposedBridge.log("XBlocker.Media: initialization skipped: ${it.javaClass.simpleName}") }
+                .onFailure { hookBridge.log("XBlocker.SSP: initialization skipped: ${it.javaClass.simpleName}") }
+            Thread({ runCatching { MediaDownloadHook(hookBridge, context, app, loader) { profileDownloadIncludeReposts }.also { mediaDownload = it }.install() }
+                .onFailure { hookBridge.log("XBlocker.Media: initialization skipped: ${it.javaClass.simpleName}") }
             }, "XBlocker-media-scan").apply { isDaemon = true }.start()
             // Whether X currently shows any activity; drives fluid-cloud capsule visibility.
             // Cross-activity transitions debounce out: the delayed report always reads the
@@ -177,7 +180,7 @@ class XHook : IXposedHookLoadPackage {
                 }
             }
             if (hooks == 0 && error.isEmpty()) error = "未找到兼容的数据入口，需要适配此 X 版本"
-            XposedBridge.log("XBlocker: adapter=$adapter hooks=$hooks")
+            hookBridge.log("XBlocker: adapter=$adapter hooks=$hooks")
             sendMarker(context, JSONObject().put("phase", "started").put("hooks", hooks).put("adapter", adapter).put("error", error)
                 .put("moduleVersion", BuildConfig.VERSION_NAME).put("moduleCode", BuildConfig.VERSION_CODE)
                 .put("scanReport", scanReport?.toJson()))
@@ -189,14 +192,12 @@ class XHook : IXposedHookLoadPackage {
             val resolution = DexKitLocator.resolve(context, loader)
             scanReport = resolution.report
             val method = checkNotNull(resolution.method) { resolution.report.details }
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    if (!enabled || p.hasThrowable() || ProfileMediaFetchGuard.isActive()) return
-                    val original = p.result ?: return
-                    try { p.result = responseFilter.filter(original) }
-                    catch (e: Exception) { error = "过滤已跳过：${e.javaClass.simpleName}" }
-                }
-            })
+            hookBridge.hookAfter(method) { p ->
+                if (!enabled || ProfileMediaFetchGuard.isActive()) return@hookAfter
+                val original = p.result ?: return@hookAfter
+                try { p.setResult(responseFilter.filter(original)) }
+                catch (e: Exception) { error = "过滤已跳过：${e.javaClass.simpleName}" }
+            }
             hooks++
             adapter = "okhttp3/GraphQL"
         }
@@ -211,19 +212,21 @@ class XHook : IXposedHookLoadPackage {
                 finally { dex.close() }
             }
             for (name in names) {
-                val cls = XposedHelpers.findClassIfExists(name, loader) ?: continue
+                val cls = Reflect.findClassIfExists(name, loader) ?: continue
                 // All parser-construction overloads are candidates: the class itself is
                 // identified by having both the 1-arg InputStream and byte[] factories.
                 val factories = cls.declaredMethods.filter { m ->
-                    m.parameterTypes.size == 1 && m.parameterTypes[0] in setOf(InputStream::class.java, ByteArray::class.java) &&
+                    !Modifier.isAbstract(m.modifiers) &&
+                        m.parameterTypes.size == 1 && m.parameterTypes[0] in setOf(InputStream::class.java, ByteArray::class.java) &&
                         m.returnType.name.startsWith("com.fasterxml.jackson.core.")
                 }
                 if (factories.none { it.parameterTypes[0] == InputStream::class.java } || factories.none { it.parameterTypes[0] == ByteArray::class.java }) continue
                 val textParams = setOf(InputStream::class.java, ByteArray::class.java, String::class.java, CharArray::class.java, java.io.Reader::class.java)
                 val methods = cls.declaredMethods.filter { m ->
                     val ps = m.parameterTypes
-                    (ps.size == 1 && ps[0] in textParams || ps.size == 3 && ps[0] == ByteArray::class.java &&
-                        ps[1] == Int::class.javaPrimitiveType && ps[2] == Int::class.javaPrimitiveType) &&
+                    !Modifier.isAbstract(m.modifiers) &&
+                        (ps.size == 1 && ps[0] in textParams || ps.size == 3 && ps[0] == ByteArray::class.java &&
+                            ps[1] == Int::class.javaPrimitiveType && ps[2] == Int::class.javaPrimitiveType) &&
                         m.returnType.name.startsWith("com.fasterxml.jackson.core.")
                 }
                 for (method in methods) {
@@ -235,9 +238,10 @@ class XHook : IXposedHookLoadPackage {
             }
             // Retained as a parser fallback for clients using generated LoganSquare mappers.
             runCatching {
-                val mapper = XposedHelpers.findClassIfExists("com.bluelinelabs.logansquare.JsonMapper", loader) ?: return@runCatching
+                val mapper = Reflect.findClassIfExists("com.bluelinelabs.logansquare.JsonMapper", loader) ?: return@runCatching
                 val overloads = mapper.declaredMethods.filter { m ->
-                    m.name in setOf("parse", "parseList") && m.parameterTypes.size == 1 &&
+                    !Modifier.isAbstract(m.modifiers) &&
+                        m.name in setOf("parse", "parseList") && m.parameterTypes.size == 1 &&
                         m.parameterTypes[0] in setOf(InputStream::class.java, ByteArray::class.java, String::class.java, CharArray::class.java)
                 }
                 for (method in overloads) {
@@ -249,36 +253,38 @@ class XHook : IXposedHookLoadPackage {
         }
 
         /** Rewrites the text payload of a hooked parse entry before the host consumes it. */
-        private fun hookTextEntry(method: java.lang.reflect.Member) {
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    if (!enabled || (depth.get() ?: 0) > 0) return
-                    depth.set(1); p.setObjectExtra("xblocker_owned", true)
+        private fun hookTextEntry(method: Executable) {
+            hookBridge.hookBeforeAfter(
+                method,
+                onBefore = { p ->
+                    if (!enabled || (depth.get() ?: 0) > 0) return@hookBeforeAfter false
+                    depth.set(1)
                     try {
-                        when (val input = p.args[0]) {
-                            is InputStream -> p.args[0] = ReplayInput.transform(input, ::transform)
+                        when (val input = p.arg(0)) {
+                            is InputStream -> p.setArg(0, ReplayInput.transform(input, ::transform))
                             is ByteArray -> {
-                                val offset = (p.args.getOrNull(1) as? Int) ?: 0
-                                val length = (p.args.getOrNull(2) as? Int) ?: input.size
+                                val offset = (p.argOrNull(1) as? Int) ?: 0
+                                val length = (p.argOrNull(2) as? Int) ?: input.size
                                 if (length in 1..TimelineFilter.MAX_CHARS && offset >= 0 && offset + length <= input.size) {
                                     val text = String(input, offset, length, Charsets.UTF_8)
                                     if (text.toByteArray(Charsets.UTF_8).contentEquals(input.copyOfRange(offset, offset + length))) {
                                         val transformed = transform(text).toByteArray(Charsets.UTF_8)
-                                        p.args[0] = transformed
-                                        if (p.args.size >= 3) { p.args[1] = 0; p.args[2] = transformed.size }
+                                        p.setArg(0, transformed)
+                                        if (p.argCount >= 3) { p.setArg(1, 0); p.setArg(2, transformed.size) }
                                     }
                                 }
                             }
-                            is String -> p.args[0] = transform(input)
-                            is CharArray -> if (input.size <= TimelineFilter.MAX_CHARS) p.args[0] = transform(String(input)).toCharArray()
+                            is String -> p.setArg(0, transform(input))
+                            is CharArray -> if (input.size <= TimelineFilter.MAX_CHARS) p.setArg(0, transform(String(input)).toCharArray())
                             else -> Unit
                         }
                     } catch (e: Exception) { error = "过滤已跳过：${e.javaClass.simpleName}" }
-                }
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    if (p.getObjectExtra("xblocker_owned") == true) depth.set(0)
-                }
-            })
+                    true
+                },
+                onAfter = { _, owned ->
+                    if (owned == true) depth.set(0)
+                },
+            )
         }
 
         /** Push a foreground-state report within ~0.4s so the capsule reacts immediately. */
@@ -306,7 +312,7 @@ class XHook : IXposedHookLoadPackage {
 
         private fun refreshAndReport() {
             try {
-                val snapshot = checkNotNull(context.contentResolver.call(bridge, "snapshot", null, null)?.getString("json")) {
+                val snapshot = checkNotNull(context.contentResolver.call(providerUri, "snapshot", null, null)?.getString("json")) {
                     "Module configuration unavailable"
                 }
                 applySnapshot(snapshot)
@@ -330,16 +336,13 @@ class XHook : IXposedHookLoadPackage {
                     .put("fp", JSONArray(stats.fingerprint.toList().sorted()))
                 stats.toMap().forEach { (key, value) -> report.put(key, value) }
                 report.put("xOwned", publishStatus(report))
-                context.contentResolver.call(bridge, "report", null, Bundle().apply { putString("json", report.toString()) })
+                context.contentResolver.call(providerUri, "report", null, Bundle().apply { putString("json", report.toString()) })
                 batch.forEach(queue::remove)
             } catch (e: Exception) {
-                // Filtering must not depend on provider visibility: some OEM builds keep the
-                // provider hidden right after an APK update cleared the URI grant. Fall back
-                // to reading the module prefs LSPosed exposes to scoped processes.
                 val snapshot = if (BuildConfig.FPA_COMPAT) hostConfig?.read() else prefsSnapshot()
                 if (applySnapshot(snapshot) && !prefsFallbackLogged) {
                     prefsFallbackLogged = true
-                    XposedBridge.log("XBlocker: prefs fallback active (rules=${filter?.ruleCount ?: 0})")
+                    hookBridge.log("XBlocker: prefs fallback active (rules=${filter?.ruleCount ?: 0})")
                 }
                 // Some ColorOS builds refuse to restart our provider after its task is
                 // dismissed. Keep the live notification owned by X and refresh it from the
@@ -351,7 +354,7 @@ class XHook : IXposedHookLoadPackage {
                 val now = System.currentTimeMillis()
                 if (now - lastBridgeLog > 60_000) {
                     lastBridgeLog = now
-                    if (snapshot == null) XposedBridge.log("XBlocker: bridge unavailable: ${e.javaClass.simpleName}: ${e.message?.take(160)}")
+                    if (snapshot == null) hookBridge.log("XBlocker: bridge unavailable: ${e.javaClass.simpleName}: ${e.message?.take(160)}")
                     sendMarker(context, JSONObject().put("phase", "bridge-failed")
                         .put("fallback", snapshot != null)
                         .put("error", "${e.javaClass.simpleName}: ${e.message?.take(160)}"))
@@ -370,7 +373,7 @@ class XHook : IXposedHookLoadPackage {
             focusStatus = !BuildConfig.FPA_COMPAT && json.optBoolean("focusNotification", false)
             profileDownloadIncludeReposts = json.optBoolean("profileDownloadIncludeReposts", false)
             hostConfig?.let { cache -> runCatching { cache.save(snapshot) }
-                .onFailure { XposedBridge.log("XBlocker.FPA: config cache write failed: ${it.javaClass.simpleName}") } }
+                .onFailure { hookBridge.log("XBlocker.FPA: config cache write failed: ${it.javaClass.simpleName}") } }
             lastSnapshot = snapshot
             return true
         }
@@ -389,25 +392,14 @@ class XHook : IXposedHookLoadPackage {
                 ?.cancel(io.github.xblocker.fluid.FocusStatus.NOTIFICATION_ID)
             true
         }.getOrElse {
-            XposedBridge.log("XBlocker.Fluid: X process notification failed: ${it.javaClass.simpleName}")
+            hookBridge.log("XBlocker.Fluid: X process notification failed: ${it.javaClass.simpleName}")
             false
         }
 
-        /** Rebuilds the snapshot JSON directly from the module's shared prefs file. */
-        private fun prefsSnapshot(): String? = runCatching {
-            val prefs = de.robv.android.xposed.XSharedPreferences("io.github.bileizhen.xblocker", "xblocker")
-            // Absent "settings" means the app runs on defaults; "{}" decodes to the same.
-            val settings = prefs.getString("settings", null) ?: "{}"
-            val cloud = prefs.getString("cloud", null)
-            if (cloud == null) {
-                if (prefsFailureLogged.compareAndSet(false, true))
-                    XposedBridge.log("XBlocker: prefs fallback unreadable (cloud=false, file=${prefs.file?.absolutePath})")
-                return@runCatching null
-            }
-            JSONObject().put("settings", JSONObject(settings)).put("cloud", cloud)
-                .put("fluidCloud", prefs.getBoolean("fluidCloud", false))
-                .put("focusNotification", prefs.getBoolean("focusNotification", false))
-                .put("profileDownloadIncludeReposts", prefs.getBoolean("profileDownloadIncludeReposts", false)).toString()
-        }.onFailure { if (prefsFailureLogged.compareAndSet(false, true)) XposedBridge.log("XBlocker: prefs fallback error: ${it.javaClass.simpleName}: ${it.message?.take(120)}") }.getOrNull()
+        /**
+         * Legacy XSharedPreferences is unavailable under libxposed API 102; Stage 2 replaces
+         * this with remote config + HostConfigCache zero-background sync.
+         */
+        private fun prefsSnapshot(): String? = if (hookBridge.isModernApi) null else null
     }
 }

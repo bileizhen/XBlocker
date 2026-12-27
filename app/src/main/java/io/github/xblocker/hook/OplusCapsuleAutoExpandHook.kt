@@ -1,8 +1,6 @@
 package io.github.xblocker.hook
 
 import android.service.notification.StatusBarNotification
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import io.github.xblocker.fluid.OplusCapsulePolicy
 import java.lang.reflect.Modifier
 import java.util.Collections
@@ -15,7 +13,7 @@ internal object OplusCapsuleAutoExpandHook {
     private const val TAG = "XBlocker.FluidCloud"
     private val installed = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
 
-    fun install(clazz: Class<*>) {
+    fun install(bridge: HookBridge, clazz: Class<*>) {
         if (!installed.add(clazz)) return
         runCatching {
             // Fingerprint the inspected plugin layout before hooking an obfuscated method.
@@ -31,37 +29,35 @@ internal object OplusCapsuleAutoExpandHook {
             check(clazz.getDeclaredMethod("f").returnType == String::class.java)
             val logged = AtomicBoolean()
             val failed = AtomicBoolean()
-            XposedBridge.hookMethod(automaticReminder, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    runCatching {
-                        val source = base.get(param.thisObject) ?: return
-                        // Only notification-backed models have this field type. UPK/service
-                        // models and unrelated X notifications retain the system decision.
-                        val notificationField = source.javaClass.declaredFields.singleOrNull {
-                            it.type == StatusBarNotification::class.java && !Modifier.isStatic(it.modifiers)
-                        } ?: return
-                        notificationField.isAccessible = true
-                        val sbn = notificationField.get(source) as? StatusBarNotification ?: return
-                        if (!OplusCapsulePolicy.suppressAutomaticExpansion(
-                                sbn.packageName, sbn.id, sbn.notification.channelId)) return
-                        // CardsRepository passes this result to the automatic card list.
-                        // Its manual list does not consult this predicate, so tapping the
-                        // capsule can still expand it. Apply on every report/re-entry.
-                        param.result = false
-                        if (logged.compareAndSet(false, true)) {
-                            XposedBridge.log("$TAG: default collapsed status capsule (${sbn.packageName})")
-                        }
-                    }.onFailure {
-                        if (failed.compareAndSet(false, true)) {
-                            XposedBridge.log("$TAG: collapsed status lookup unavailable: ${it.javaClass.simpleName}")
-                        }
+            bridge.hookBefore(automaticReminder) { param ->
+                runCatching {
+                    val source = base.get(param.thisObject) ?: return@runCatching
+                    // Only notification-backed models have this field type. UPK/service
+                    // models and unrelated X notifications retain the system decision.
+                    val notificationField = source.javaClass.declaredFields.singleOrNull {
+                        it.type == StatusBarNotification::class.java && !Modifier.isStatic(it.modifiers)
+                    } ?: return@runCatching
+                    notificationField.isAccessible = true
+                    val sbn = notificationField.get(source) as? StatusBarNotification ?: return@runCatching
+                    if (!OplusCapsulePolicy.suppressAutomaticExpansion(
+                            sbn.packageName, sbn.id, sbn.notification.channelId)) return@runCatching
+                    // CardsRepository passes this result to the automatic card list.
+                    // Its manual list does not consult this predicate, so tapping the
+                    // capsule can still expand it. Apply on every report/re-entry.
+                    param.returnEarly(false)
+                    if (logged.compareAndSet(false, true)) {
+                        bridge.log("$TAG: default collapsed status capsule (${sbn.packageName})")
+                    }
+                }.onFailure {
+                    if (failed.compareAndSet(false, true)) {
+                        bridge.log("$TAG: collapsed status lookup unavailable: ${it.javaClass.simpleName}")
                     }
                 }
-            })
-            XposedBridge.log("$TAG: hooked automatic capsule reminder (${clazz.name}.L)")
+            }
+            bridge.log("$TAG: hooked automatic capsule reminder (${clazz.name}.L)")
         }.onFailure {
             installed.remove(clazz)
-            XposedBridge.log("$TAG: automatic capsule reminder hook unavailable: ${it.javaClass.simpleName}")
+            bridge.log("$TAG: automatic capsule reminder hook unavailable: ${it.javaClass.simpleName}")
         }
     }
 }

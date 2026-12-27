@@ -12,6 +12,11 @@ class FpaXHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     override fun handleLoadPackage(param: XC_LoadPackage.LoadPackageParam) {
         if (param.packageName != "com.twitter.android") return
-        XHook().handlePackage(param.packageName, param.processName, param.classLoader)
+        XHook.handlePackage(
+            LegacyHookBridge(EmbeddedModule.apkPath),
+            param.packageName,
+            param.classLoader,
+            param.processName,
+        )
     }
 }
