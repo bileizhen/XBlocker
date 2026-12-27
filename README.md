@@ -11,7 +11,7 @@ Android 原生 X 客户端的 LSPosed 过滤模块
   <a href="https://github.com/bileizhen/XBlocker/issues"><img src="https://img.shields.io/github/issues/bileizhen/XBlocker" alt="GitHub Issues"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://developer.android.com/about/versions/pie"><img src="https://img.shields.io/badge/Android-9%2B-blue.svg" alt="Android 9+"></a>
-  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_101-orange.svg" alt="LSPosed API 101"></a>
+  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_102-orange.svg" alt="LSPosed API 101"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/v/tag/bileizhen/XBlocker?label=release" alt="Latest Release"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/downloads/bileizhen/XBlocker/total" alt="Downloads"></a>
 </p>
