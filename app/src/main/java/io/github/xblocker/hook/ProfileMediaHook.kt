@@ -12,8 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import io.github.xblocker.core.ProfileMediaItem
 import io.github.xblocker.core.ProfileMediaParseOptions
 import io.github.xblocker.core.ProfileMediaParser
@@ -52,26 +50,24 @@ internal object HostGraphQlClient {
         private set
     private val installed = AtomicBoolean(false)
 
-    fun install(loader: ClassLoader) {
+    fun install(bridge: HookBridge, loader: ClassLoader) {
         if (!installed.compareAndSet(false, true)) return
         runCatching {
             val requestClass = loader.loadClass("okhttp3.Request")
             val clientClass = loader.loadClass("okhttp3.OkHttpClient")
-            XposedBridge.hookMethod(clientClass.getMethod("newCall", requestClass), object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    if (client != null) return
-                    runCatching {
-                        val request = p.args[0]
-                        val url = request.javaClass.getMethod("url").invoke(request) ?: return
-                        val host = url.javaClass.getMethod("host").invoke(url) as? String ?: return
-                        val path = url.javaClass.getMethod("encodedPath").invoke(url) as? String ?: return
-                        if ((host == "api.x.com" || host == "api.twitter.com") && path.startsWith("/graphql/")) {
-                            client = p.thisObject
-                        }
+            bridge.hookBefore(clientClass.getMethod("newCall", requestClass)) { p ->
+                if (client != null) return@hookBefore
+                runCatching {
+                    val request = p.arg(0) ?: return@runCatching
+                    val url = request.javaClass.getMethod("url").invoke(request) ?: return@runCatching
+                    val host = url.javaClass.getMethod("host").invoke(url) as? String ?: return@runCatching
+                    val path = url.javaClass.getMethod("encodedPath").invoke(url) as? String ?: return@runCatching
+                    if ((host == "api.x.com" || host == "api.twitter.com") && path.startsWith("/graphql/")) {
+                        client = p.thisObject
                     }
                 }
-            })
-        }.onFailure { XposedBridge.log("XBlocker.Profile: network capture skipped: ${it.javaClass.simpleName}") }
+            }
+        }.onFailure { bridge.log("XBlocker.Profile: network capture skipped: ${it.javaClass.simpleName}") }
     }
 }
 
@@ -101,6 +97,7 @@ internal object ProfileMediaFetchGuard {
  * authenticated OkHttp client.
  */
 internal class ProfileMediaHook(
+    private val hookBridge: HookBridge,
     private val context: Context,
     private val loader: ClassLoader,
     private val targets: ProfileMediaTargets,
@@ -189,53 +186,49 @@ internal class ProfileMediaHook(
     fun install() {
         check(buttonConstructor.parameterCount == 3) { "profile button shape changed" }
         check(buttonTypeValue != null) { "profile button type is not an enum" }
-        HostGraphQlClient.install(loader)
+        HostGraphQlClient.install(hookBridge, loader)
         // The phone row renders the pill list first and the follow button last, so the download
         // pill is emitted right after the follow button returns (still inside the row's Row).
         followMethod?.takeIf { followComposerIndex >= 0 }?.let { method ->
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    runCatching { emitAfterFollow(p) }.onFailure {
-                        XposedBridge.log("XBlocker.Profile: trailing button skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
-                    }
+            hookBridge.hookAfter(method) { p ->
+                runCatching { emitAfterFollow(p) }.onFailure {
+                    hookBridge.log("XBlocker.Profile: trailing button skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
                 }
-            })
+            }
         }
         rowMethods.forEach { rowMethod ->
-            XposedBridge.hookMethod(rowMethod, object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
+            hookBridge.hookBeforeAfter(
+                rowMethod,
+                onBefore = { p ->
                     runCatching { decorate(p) }.onFailure {
-                        XposedBridge.log("XBlocker.Profile: button skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
+                        hookBridge.log("XBlocker.Profile: button skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
                     }
-                }
-                override fun afterHookedMethod(p: MethodHookParam) { activeRow.remove() }
-            })
+                    null
+                },
+                onAfter = { _, _ -> activeRow.remove() },
+            )
         }
         // Overflow menu: append photo/video only entries to the menu model and wrap the action
         // callback so their markers start a filtered collection run instead of an X action.
         menuModelClass?.declaredConstructors?.forEach { ctor ->
-            XposedBridge.hookMethod(ctor, object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    runCatching { decorateMenu(p) }.onFailure {
-                        XposedBridge.log("XBlocker.Profile: menu item skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
-                    }
+            hookBridge.hookBefore(ctor) { p ->
+                runCatching { decorateMenu(p) }.onFailure {
+                    hookBridge.log("XBlocker.Profile: menu item skipped: ${it.javaClass.simpleName}: ${it.message?.take(120)}")
                 }
-            })
+            }
         }
         menuRenderer?.let { method ->
             val indices = method.parameterTypes.indices.filter { function1.isAssignableFrom(method.parameterTypes[it]) }
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    runCatching {
-                        for (index in indices) {
-                            val original = p.args.getOrNull(index) ?: continue
-                            p.args[index] = wrapMenuCallback(original)
-                        }
-                    }.onFailure {
-                        XposedBridge.log("XBlocker.Profile: menu callback skipped: ${it.javaClass.simpleName}")
+            hookBridge.hookBefore(method) { p ->
+                runCatching {
+                    for (index in indices) {
+                        val original = p.argOrNull(index) ?: continue
+                        p.setArg(index, wrapMenuCallback(original))
                     }
+                }.onFailure {
+                    hookBridge.log("XBlocker.Profile: menu callback skipped: ${it.javaClass.simpleName}")
                 }
-            })
+            }
         }
     }
 
@@ -244,16 +237,17 @@ internal class ProfileMediaHook(
      * (state, onAction, followState, pills, Modifier, Composer, flags). Locate the immutable
      * pill list, the action callback and the header state by type instead of argument index.
      */
-    private fun decorate(p: XC_MethodHook.MethodHookParam) {
-        val listIndex = p.args.indexOfFirst { it != null && immutableListType.isInstance(it) }
+    private fun decorate(p: BeforeCall) {
+        val listIndex = (0 until p.argCount).firstOrNull { i -> p.arg(i)?.let(immutableListType::isInstance) == true } ?: -1
         if (listIndex < 0) return
-        val callbackIndex = p.args.indexOfFirst { it != null && function1.isInstance(it) }
+        val callbackIndex = (0 until p.argCount).firstOrNull { i -> p.arg(i)?.let(function1::isInstance) == true } ?: -1
         if (callbackIndex < 0) return
-        val callback = p.args[callbackIndex]
+        val callback = p.arg(callbackIndex) ?: return
         var user: User? = null
         var stateIndex = -1
-        for ((index, value) in p.args.withIndex()) {
-            if (value == null || index == listIndex || index == callbackIndex) continue
+        for (index in 0 until p.argCount) {
+            if (index == listIndex || index == callbackIndex) continue
+            val value = p.arg(index) ?: continue
             if (value is Number || value is Boolean || value is Char) continue
             if (modifierType.isInstance(value)) continue
             if (value.javaClass.name.startsWith("androidx.compose.runtime.")) continue
@@ -275,26 +269,27 @@ internal class ProfileMediaHook(
             items[user.id] = it
             if (items.size > 64) items.clear()
         }
-        p.args[callbackIndex] = wrapCallback(callback, marker)
+        val wrappedCallback = wrapCallback(callback, marker)
+        p.setArg(callbackIndex, wrappedCallback)
         // List-before-follow rows (phones) get the pill appended after the follow button instead,
         // so it stays the rightmost action. Rows that render the list last append it directly.
         if (followMethod != null && renderer != null && emptyModifier != null && stateIndex > listIndex) {
-            activeRow.set(RowContext(user, p.args[callbackIndex], marker, item))
+            activeRow.set(RowContext(user, wrappedCallback, marker, item))
             return
         }
-        val originalList = (p.args[listIndex] as? List<*>) ?: emptyList<Any?>()
+        val originalList = (p.arg(listIndex) as? List<*>) ?: emptyList<Any?>()
         if (originalList.any { handlerOf(it) === marker }) return
         val target = ArrayList<Any?>(originalList.size + 1)
         target.addAll(originalList)
         target.add(item)
         val list = immutableList.invoke(null, target) ?: return
-        p.args[listIndex] = list
+        p.setArg(listIndex, list)
     }
 
-    private fun emitAfterFollow(p: XC_MethodHook.MethodHookParam) {
-        if (p.hasThrowable()) return
+    private fun emitAfterFollow(p: AfterCall) {
+        if (p.throwable != null) return
         val ctx = activeRow.get() ?: return
-        val composer = p.args.getOrNull(followComposerIndex)
+        val composer = p.argOrNull(followComposerIndex)
         val modifier = emptyModifier
         val target = renderer ?: return
         if (composer == null || modifier == null) return
@@ -338,17 +333,19 @@ internal class ProfileMediaHook(
     ).also { callbackWrappers[original] = it }
 
     /** Appends the two filtered-download entries to the profile overflow menu's item list. */
-    private fun decorateMenu(p: XC_MethodHook.MethodHookParam) {
+    private fun decorateMenu(p: BeforeCall) {
         if (profileUser == null) return
         val ctor = menuItemConstructor ?: return
         val markerField = menuMarkerField ?: return
         val itemClass = menuItemClass ?: return
-        val listIndex = p.args.indexOfFirst { it != null && immutableListType.isInstance(it) }
+        val listIndex = (0 until p.argCount).firstOrNull { i -> p.arg(i)?.let(immutableListType::isInstance) == true } ?: -1
         if (listIndex < 0) return
-        val original = p.args[listIndex] as? List<*> ?: return
+        val original = p.arg(listIndex) as? List<*> ?: return
         val markers = listOf(photosMarker, videosMarker)
         if (original.any { item -> markers.any { marker -> markerOf(item, markerField) === marker } }) return
-        val icon = menuIconValue ?: p.args.filterNotNull().filter { itemClass.isInstance(it) }
+        val icon = menuIconValue ?: (0 until p.argCount).asSequence()
+            .mapNotNull { p.arg(it) }
+            .filter { itemClass.isInstance(it) }
             .mapNotNull { item -> menuIconField?.let { field -> runCatching { field.get(item) }.getOrNull() } }
             .firstOrNull()
         fun createMenuItem(title: String, marker: Any): Any = if (ctor.parameterCount == 6) {
@@ -365,7 +362,7 @@ internal class ProfileMediaHook(
         target.add(photos)
         target.add(videos)
         val list = immutableList.invoke(null, target) ?: return
-        p.args[listIndex] = list
+        p.setArg(listIndex, list)
     }
 
     private fun markerOf(item: Any?, field: Field): Any? = item?.let { runCatching { field.get(it) }.getOrNull() }
@@ -449,16 +446,6 @@ internal class ProfileMediaHook(
         }
     }
 
-    private fun resolveIncludeReposts(): Boolean {
-        val snapshot = runCatching {
-            context.contentResolver.call(bridge, "snapshot", null, null)?.getString("json")
-        }.getOrNull()
-        if (!snapshot.isNullOrEmpty()) {
-            runCatching { return JSONObject(snapshot).optBoolean("profileDownloadIncludeReposts", false) }
-        }
-        return includeReposts()
-    }
-
     private fun start(user: User, filter: MediaFilter = MediaFilter.ALL) {
         // A new request supersedes any run still waiting on the previous profile or a backoff;
         // the notification immediately switches to the profile the user just tapped.
@@ -474,7 +461,7 @@ internal class ProfileMediaHook(
             var recognizedSources = 0
             var lastError: Throwable? = null
             try {
-                val includeRepostsAndQuotes = resolveIncludeReposts()
+                val includeRepostsAndQuotes = includeReposts()
                 val parseOptions = ProfileMediaParseOptions(
                     ownerUserId = user.id,
                     includeRepostsAndQuotes = includeRepostsAndQuotes,
@@ -526,7 +513,7 @@ internal class ProfileMediaHook(
                         if (e is Superseded || generation.get() != runId) throw e
                         if (sourceRecognized) recognizedSources++
                         lastError = e
-                        XposedBridge.log("XBlocker.Profile: ${source.operationName} stopped: ${e.javaClass.simpleName}: ${e.message?.take(120)}")
+                        hookBridge.log("XBlocker.Profile: ${source.operationName} stopped: ${e.javaClass.simpleName}: ${e.message?.take(120)}")
                     }
                 }
                 if (generation.get() != runId) throw Superseded()
@@ -547,7 +534,7 @@ internal class ProfileMediaHook(
                         (if (totalSkipped > 0) ", skipped $totalSkipped" else "")
                 }
                 toast(message)
-                XposedBridge.log("XBlocker.Profile: pages=$pages queued=$queued saved=$alreadySaved unavailable=$unavailable includeReposts=$includeRepostsAndQuotes capped=${run.capped}")
+                hookBridge.log("XBlocker.Profile: pages=$pages queued=$queued saved=$alreadySaved unavailable=$unavailable includeReposts=$includeRepostsAndQuotes capped=${run.capped}")
             } catch (e: Throwable) {
                 if (e is Superseded || generation.get() != runId) return@execute
                 val message = when {
@@ -559,7 +546,7 @@ internal class ProfileMediaHook(
                     else -> if (chinese()) "获取媒体失败：${e.javaClass.simpleName}" else "Media collection failed: ${e.javaClass.simpleName}"
                 }
                 toast(message)
-                XposedBridge.log("XBlocker.Profile: ${e.javaClass.simpleName}: ${e.message?.take(160)}")
+                hookBridge.log("XBlocker.Profile: ${e.javaClass.simpleName}: ${e.message?.take(160)}")
             } finally {
                 if (generation.get() == runId) cancelProgress()
             }

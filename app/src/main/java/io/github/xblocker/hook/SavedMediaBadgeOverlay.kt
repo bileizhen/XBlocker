@@ -13,8 +13,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.SystemClock
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import io.github.xblocker.BuildConfig
 import org.luckypray.dexkit.wrap.DexField
 import org.luckypray.dexkit.wrap.DexMethod
@@ -37,13 +35,20 @@ import java.util.concurrent.atomic.AtomicInteger
  * downloads or deletions without forcing recomposition or scrolling.
  */
 internal class SavedMediaBadgeOverlay(
+    private val bridge: HookBridge,
     private val context: Context,
+    private val app: Application,
     private val loader: ClassLoader,
     private val targets: MediaMenuTargets,
     private val main: Handler,
     private val function1: Class<*>,
     private val unit: Any,
     private val chinese: () -> Boolean,
+    private val savedMediaIdsProvider: () -> String? = {
+        runCatching {
+            context.contentResolver.call(Uri.parse(BRIDGE_URI), "savedMediaIds", null, null)?.getString("ids")
+        }.getOrNull()
+    },
 ) {
     private val syncExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "XBlocker-saved-index").apply { isDaemon = true }
@@ -140,38 +145,36 @@ internal class SavedMediaBadgeOverlay(
             }
         }
 
-        XposedBridge.hookMethod(renderer, object : XC_MethodHook() {
-            override fun beforeHookedMethod(p: MethodHookParam) {
-                runCatching {
-                    val mediaObj = p.args.getOrNull(0) ?: return
-                    val mediaId = HostMediaSelection.mediaIdOf(mediaObj, targets.models) ?: return
-                    val isVideo = HostMediaSelection.isVideoModel(mediaObj, targets.models)
-                    val rawModifier = p.args.getOrNull(modifierIndex)
-                    val baseModifier = rawModifier ?: emptyModifier ?: return
-                    val proxy = drawProxyFor(mediaId, isVideo)
-                    p.args[modifierIndex] = drawWithContentMethod.invoke(null, baseModifier, proxy)
-                    // Clear Compose changed flags for modifierIndex so composer.changed(modifier) runs dynamically.
-                    val changedArgIndex = composerIndex + 1 + (modifierIndex / 10)
-                    val shift = (modifierIndex % 10) * 3 + 1
-                    if (changedArgIndex < p.args.size) {
-                        (p.args[changedArgIndex] as? Int)?.let { flags ->
-                            p.args[changedArgIndex] = flags and (0x7 shl shift).inv()
-                        }
+        bridge.hookBefore(renderer) { p ->
+            runCatching {
+                val mediaObj = p.argOrNull(0) ?: return@runCatching
+                val mediaId = HostMediaSelection.mediaIdOf(mediaObj, targets.models) ?: return@runCatching
+                val isVideo = HostMediaSelection.isVideoModel(mediaObj, targets.models)
+                val rawModifier = p.argOrNull(modifierIndex)
+                val baseModifier = rawModifier ?: emptyModifier ?: return@runCatching
+                val proxy = drawProxyFor(mediaId, isVideo)
+                p.setArg(modifierIndex, drawWithContentMethod.invoke(null, baseModifier, proxy))
+                // Clear Compose changed flags for modifierIndex so composer.changed(modifier) runs dynamically.
+                val changedArgIndex = composerIndex + 1 + (modifierIndex / 10)
+                val shift = (modifierIndex % 10) * 3 + 1
+                if (changedArgIndex < p.argCount) {
+                    (p.arg(changedArgIndex) as? Int)?.let { flags ->
+                        p.setArg(changedArgIndex, flags and (0x7 shl shift).inv())
                     }
-                    // If modifier was omitted via defaultMask, clear its default bit so our modifier isn't overwritten.
-                    if (rawModifier == null && modifierIndex < 31 && p.args.size > composerIndex + 2) {
-                        val defaultIndex = p.args.lastIndex
-                        (p.args[defaultIndex] as? Int)?.let { mask ->
-                            p.args[defaultIndex] = mask and (1 shl modifierIndex).inv()
-                        }
+                }
+                // If modifier was omitted via defaultMask, clear its default bit so our modifier isn't overwritten.
+                if (rawModifier == null && modifierIndex < 31 && p.argCount > composerIndex + 2) {
+                    val defaultIndex = p.argCount - 1
+                    (p.arg(defaultIndex) as? Int)?.let { mask ->
+                        p.setArg(defaultIndex, mask and (1 shl modifierIndex).inv())
                     }
-                    maybeRefresh(STALE_SCROLL_MS)
-                }.onFailure(::logOnce)
-            }
-        })
+                }
+                maybeRefresh(STALE_SCROLL_MS)
+            }.onFailure(::logOnce)
+        }
 
         // Refresh saved IDs whenever X returns to foreground (e.g., after deleting files in XBlocker).
-        (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(
+        app.registerActivityLifecycleCallbacks(
             object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) { maybeRefresh(STALE_RESUME_MS) }
                 override fun onActivityCreated(a: Activity, s: Bundle?) = Unit
@@ -184,7 +187,7 @@ internal class SavedMediaBadgeOverlay(
         )
         refresh(force = true)
         if (BuildConfig.DEBUG) {
-            XposedBridge.log("XBlocker.Media: saved badge overlay hooked $rendererDesc")
+            bridge.log("XBlocker.Media: saved badge overlay hooked $rendererDesc")
         }
         return true
     }
@@ -213,10 +216,7 @@ internal class SavedMediaBadgeOverlay(
         if (!refreshing.compareAndSet(false, true)) return
         syncExecutor.execute {
             try {
-                val response = runCatching {
-                    context.contentResolver.call(Uri.parse(BRIDGE_URI), "savedMediaIds", null, null)
-                }.getOrNull() ?: return@execute
-                val raw = response.getString("ids").orEmpty()
+                val raw = savedMediaIdsProvider() ?: return@execute
                 val fresh = HashSet<String>()
                 if (raw.isNotEmpty()) {
                     var start = 0
@@ -241,7 +241,7 @@ internal class SavedMediaBadgeOverlay(
                 }
                 lastRefreshElapsed = SystemClock.elapsedRealtime()
                 if (BuildConfig.DEBUG && changed) {
-                    XposedBridge.log("XBlocker.Media: saved badge index synced count=${savedIds.size}")
+                    bridge.log("XBlocker.Media: saved badge index synced count=${savedIds.size}")
                 }
             } catch (e: Throwable) {
                 logOnce(e)
@@ -416,7 +416,7 @@ internal class SavedMediaBadgeOverlay(
     private fun logOnce(error: Throwable) {
         if (!loggedError) {
             loggedError = true
-            XposedBridge.log("XBlocker.Media: saved badge skipped: ${error.javaClass.simpleName}: ${error.message}")
+            bridge.log("XBlocker.Media: saved badge skipped: ${error.javaClass.simpleName}: ${error.message}")
         }
     }
 

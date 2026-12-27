@@ -4,10 +4,8 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.service.notification.StatusBarNotification
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,52 +23,56 @@ internal object XiaomiFocusHook {
     private const val X_PACKAGE = "com.twitter.android"
     private val hooked = Collections.newSetFromMap(ConcurrentHashMap<Method, Boolean>())
 
-    fun install(loader: ClassLoader) {
+    fun install(bridge: HookBridge, loader: ClassLoader) {
         // SystemUI is also a recommended scope on other brands: absent Xiaomi classes
         // simply do nothing. Always watch plugins, even if one class was found directly.
-        installChecks(loader)
-        val factory = XposedHelpers.findClassIfExists(
+        installChecks(bridge, loader)
+        val factory = Reflect.findClassIfExists(
             "com.android.systemui.shared.plugins.PluginInstance\$PluginFactory", loader,
         ) ?: return
         factory.declaredMethods.filter {
-            it.name == "createPluginContext" && Context::class.java.isAssignableFrom(it.returnType)
+            !Modifier.isAbstract(it.modifiers) &&
+                it.name == "createPluginContext" &&
+                Context::class.java.isAssignableFrom(it.returnType)
         }.forEach { method ->
-            hookOnce(method, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val context = param.result as? Context ?: return
-                    runCatching { installChecks(context.classLoader) }
-                        .onFailure { log("plugin inspection failed: ${it.javaClass.simpleName}") }
+            hookOnce(bridge, method) {
+                bridge.hookAfter(method) { param ->
+                    val context = param.result as? Context ?: return@hookAfter
+                    runCatching { installChecks(bridge, context.classLoader) }
+                        .onFailure { log(bridge, "plugin inspection failed: ${it.javaClass.simpleName}") }
                 }
-            })
+            }
         }
     }
 
-    private fun installChecks(loader: ClassLoader) {
+    private fun installChecks(bridge: HookBridge, loader: ClassLoader) {
         val targets = mapOf(
             "miui.systemui.notification.NotificationSettingsManager" to setOf("canShowFocus", "canCustomFocus"),
             "miui.systemui.notification.focus.SignatureChecker" to setOf("checkSignatures"),
         )
         for ((name, methods) in targets) {
-            val target = XposedHelpers.findClassIfExists(name, loader) ?: continue
+            val target = Reflect.findClassIfExists(name, loader) ?: continue
             target.declaredMethods.filter {
-                it.name in methods && it.returnType == Boolean::class.javaPrimitiveType
+                !Modifier.isAbstract(it.modifiers) &&
+                    it.name in methods &&
+                    it.returnType == Boolean::class.javaPrimitiveType
             }.forEach { method ->
                 val reported = AtomicBoolean()
                 val xUnmatched = AtomicBoolean()
-                hookOnce(method, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
+                hookOnce(bridge, method) {
+                    bridge.hookBefore(method) { param ->
                         // Never infer notification ownership from the SystemUI context.
-                        val reason = allowed(param.args)
+                        val reason = allowed(param)
                         if (reason != null) {
-                            param.result = true
-                            if (reported.compareAndSet(false, true)) log("allowed XBlocker: ${method.name} ($reason)")
-                        } else if (referencesX(param.args) && xUnmatched.compareAndSet(false, true)) {
+                            param.returnEarly(true)
+                            if (reported.compareAndSet(false, true)) log(bridge, "allowed XBlocker: ${method.name} ($reason)")
+                        } else if (referencesX(param) && xUnmatched.compareAndSet(false, true)) {
                             // An X-owned check our rules did not cover — likely a call form
                             // carrying only the package string. Recorded to guide a wider rule.
-                            log("X request without module payload: ${method.name}")
+                            log(bridge, "X request without module payload: ${method.name}")
                         }
                     }
-                })
+                }
             }
         }
     }
@@ -82,8 +84,9 @@ internal object XiaomiFocusHook {
      * 2. a notification of any package carrying this module's focus payload — the
      *    X-owned live route, whose posting package is com.twitter.android.
      */
-    private fun allowed(args: Array<Any?>): String? {
-        for (value in args) {
+    private fun allowed(call: BeforeCall): String? {
+        for (i in 0 until call.argCount) {
+            val value = call.arg(i)
             if (value is StatusBarNotification) {
                 if (value.packageName == MODULE_PACKAGE) return "module-package"
                 if (carriesOurPayload(value)) return "focus-payload@${value.packageName}"
@@ -96,8 +99,14 @@ internal object XiaomiFocusHook {
         io.github.xblocker.fluid.XiaomiFocusPayload.owns(
             sbn.notification?.extras?.getString(io.github.xblocker.fluid.XiaomiFocusPayload.PARAM_KEY))
 
-    private fun referencesX(args: Array<Any?>): Boolean = args.any {
-        (it as? StatusBarNotification)?.packageName == X_PACKAGE || identityOf(it) == X_PACKAGE
+    private fun referencesX(call: BeforeCall): Boolean {
+        for (i in 0 until call.argCount) {
+            val value = call.arg(i)
+            if ((value as? StatusBarNotification)?.packageName == X_PACKAGE || identityOf(value) == X_PACKAGE) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun identityOf(value: Any?): String? = when (value) {
@@ -107,15 +116,15 @@ internal object XiaomiFocusHook {
         else -> null
     }
 
-    private fun hookOnce(method: Method, callback: XC_MethodHook) {
+    private fun hookOnce(bridge: HookBridge, method: Method, register: () -> Unit) {
         if (!hooked.add(method)) return
-        runCatching { XposedBridge.hookMethod(method, callback) }
-            .onSuccess { log("hooked ${method.declaringClass.name}.${method.name}") }
+        runCatching { register() }
+            .onSuccess { log(bridge, "hooked ${method.declaringClass.name}.${method.name}") }
             .onFailure {
                 hooked.remove(method)
-                log("hook unavailable: ${method.name}: ${it.javaClass.simpleName}")
+                log(bridge, "hook unavailable: ${method.name}: ${it.javaClass.simpleName}")
             }
     }
 
-    private fun log(message: String) = XposedBridge.log("XBlocker.Focus: $message")
+    private fun log(bridge: HookBridge, message: String) = bridge.log("XBlocker.Focus: $message")
 }

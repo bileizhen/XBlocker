@@ -20,7 +20,6 @@
         <meta-data android:name="xposeddescription" android:value="@string/module_description" />
         <meta-data android:name="xposedminversion" android:value="${xposedMinVersion}" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
-        <meta-data android:name="xposedsharedprefs" android:value="true" />
         <meta-data android:name="com.xiaomi.xms.APP_ID" android:value="@string/xiaomi_app_id" />
         <meta-data android:name="com.xiaomi.xms.BUILD_TYPE_DEBUG" android:value="${xiaomiDebug}" />
         <activity android:name=".ui.MainActivity" android:exported="true">

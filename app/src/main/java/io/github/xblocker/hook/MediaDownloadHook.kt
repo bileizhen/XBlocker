@@ -1,13 +1,12 @@
 package io.github.xblocker.hook
 
+import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import io.github.xblocker.download.MediaDownloadPolicy
 import org.json.JSONObject
 import org.luckypray.dexkit.wrap.DexField
@@ -29,7 +28,9 @@ import javax.net.ssl.HttpsURLConnection
 
 /** Native adapters discovered from behavior and signatures, without a version allowlist. */
 internal class MediaDownloadHook(
+    private val bridge: HookBridge,
     private val context: Context,
+    private val app: Application,
     private val loader: ClassLoader,
     private val profileIncludeReposts: () -> Boolean = { false },
 ) {
@@ -100,25 +101,26 @@ internal class MediaDownloadHook(
         scanReport = resolution.report
         targets = resolution.targets ?: run {
             status = "scan_failed"
-            XposedBridge.log("XBlocker.Media: scan_failed ${resolution.report}")
+            bridge.log("XBlocker.Media: scan_failed ${resolution.report}")
             return
         }
         var installed = 0
         fun model(value: Any) = HostMediaSelection.findInCallback(value, targets.models)
-        fun installOne(descriptor: String?, action: (XC_MethodHook.MethodHookParam) -> Unit): Boolean {
+        fun installOne(descriptor: String?, action: (BeforeCall) -> Unit): Boolean {
             descriptor ?: return false
             return runCatching { hook(DexMethod(descriptor).getMethodInstance(loader), action); installed++; true }
                 .getOrElse { logOnce(it); false }
         }
-        fun installOneAfter(descriptor: String?, action: (XC_MethodHook.MethodHookParam) -> Unit): Boolean {
+        fun installOneAfter(descriptor: String?, action: (AfterCall) -> Unit): Boolean {
             descriptor ?: return false
             return runCatching { hookAfter(DexMethod(descriptor).getMethodInstance(loader), action); installed++; true }
                 .getOrElse { logOnce(it); false }
         }
         targets.videoMenus.forEach { descriptor -> installOne(descriptor) { p ->
-            val state = p.args[0]
-            val dismiss = p.args[1]
-            p.args[2] = wrap(unwrap(p.args[2]), Binding({ model(state) }, { invoke0.invoke(dismiss) }, true, { listOf(state, dismiss) }))
+            val state = p.arg(0) ?: return@installOne
+            val dismiss = p.arg(1) ?: return@installOne
+            val callback = p.arg(2) ?: return@installOne
+            p.setArg(2, wrap(unwrap(callback), Binding({ model(state) }, { invoke0.invoke(dismiss) }, true, { listOf(state, dismiss) })))
         } }
         // Immersive player (X 12.45+): rows come from a state-derived enum list, and each plain
         // action row dispatches its enum through one of the sheet's Function1 parameters.
@@ -129,8 +131,8 @@ internal class MediaDownloadHook(
                 it != function0 && it != function1 && !it.isPrimitive && !it.name.startsWith("androidx.compose.")
             }.takeIf { it >= 0 } ?: 0
             trayHooked = installOne(descriptor) { p ->
-                val state = p.args[stateIndex] ?: return@installOne
-                val hostArgs = ArrayList<Any?>(p.args.size)
+                val state = p.arg(stateIndex) ?: return@installOne
+                val hostArgs = ArrayList<Any?>(p.argCount)
                 hostArgs.add(state)
                 val proxies = trayProxies.getOrPut(state) { IdentityHashMap() }
                 if (trayProxies.size > 32) { trayProxies.clear(); trayBindings.clear() }
@@ -139,21 +141,21 @@ internal class MediaDownloadHook(
                 method.parameterTypes.forEachIndexed { index, type ->
                     if (index == stateIndex) return@forEachIndexed
                     if (type == function1) {
-                        val original = unwrap(p.args[index] ?: return@forEachIndexed)
+                        val original = unwrap(p.arg(index) ?: return@forEachIndexed)
                         f1Indices += index
                         f1Originals += original
                         hostArgs.add(original)
                     } else if (type == function0) {
-                        p.args[index]?.let { hostArgs.add(unwrap(it)) }
+                        p.arg(index)?.let { hostArgs.add(unwrap(it)) }
                     }
                 }
                 val binding = trayBindings.getOrPut(state) { Binding({ model(state) }, null, true, { hostArgs }) }
                 for (i in f1Indices.indices) {
                     val index = f1Indices[i]
                     val original = f1Originals[i]
-                    p.args[index] = proxies.getOrPut(original) {
+                    p.setArg(index, proxies.getOrPut(original) {
                         wrap(original, binding, fallbackOnFailure = true) { value -> value != null && value === trayDownload }
-                    }
+                    })
                 }
             } || trayHooked
         }
@@ -167,10 +169,10 @@ internal class MediaDownloadHook(
             trayDownload = download
             if (items.any { it === download }) return@installOneAfter
             // Require an MP4, but keep the row even when the author disabled downloads.
-            val selected = model(p.args[0])
+            val selected = model(p.arg(0) ?: return@installOneAfter)
             val media = runCatching { HostMediaSelection.fromModel(selected, targets.models) }.getOrNull()
             val downloadable = HostMediaSelection.isDownloadable(selected, targets.models)
-            if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log(
+            if (io.github.xblocker.BuildConfig.DEBUG) bridge.log(
                 "XBlocker.Media: rows size=${items.size} added=${media?.type == "video"} " +
                     "type=${media?.type} nativeDownloadable=$downloadable")
             if (media?.type != "video") return@installOneAfter
@@ -186,11 +188,11 @@ internal class MediaDownloadHook(
         }
         var mediaMenuHooked = false
         if (saveOption != null) {
-            fun wrapMediaSave(p: XC_MethodHook.MethodHookParam, saveIndex: Int, dismissIndex: Int, optionsIndex: Int, invokeDismiss: Boolean) {
-                val original = unwrap(p.args[saveIndex] ?: return)
+            fun wrapMediaSave(p: BeforeCall, saveIndex: Int, dismissIndex: Int, optionsIndex: Int, invokeDismiss: Boolean) {
+                val original = unwrap(p.arg(saveIndex) ?: return)
                 val selected = model(original) ?: return
                 val media = runCatching { HostMediaSelection.fromModel(selected, targets.models) }.getOrNull() ?: return
-                val dismiss = p.args[dismissIndex]
+                val dismiss = p.arg(dismissIndex)
                 val rawDismiss: (() -> Unit)? = dismiss?.let { ({ invoke0.invoke(it) }) }
                 val dismissAction: (() -> Unit)? = if (invokeDismiss) rawDismiss else null
                 val proxy = mediaProxies.getOrPut(original) {
@@ -202,10 +204,10 @@ internal class MediaDownloadHook(
                     binding.menuDismiss = rawDismiss
                     binding.host = { listOf(original, dismiss) }
                 }
-                p.args[saveIndex] = proxy
-                val options = p.args[optionsIndex] as? List<*>
+                p.setArg(saveIndex, proxy)
+                val options = p.arg(optionsIndex) as? List<*>
                 if (toImmutableMethod != null && options != null && options.none { it === saveOption }) {
-                    p.args[optionsIndex] = toImmutableMethod.invoke(null, options + saveOption)
+                    p.setArg(optionsIndex, toImmutableMethod.invoke(null, options + saveOption))
                 }
             }
             mediaMenuHooked = installOne(targets.mediaPopup) { p -> wrapMediaSave(p, 3, 1, 4, false) } || mediaMenuHooked
@@ -214,30 +216,30 @@ internal class MediaDownloadHook(
                 installOneAfter(targets.mediaOptions) { p ->
                     val list = p.result as? List<*> ?: return@installOneAfter
                     if (list.any { it === saveOption }) return@installOneAfter
-                    val media = runCatching { HostMediaSelection.fromModel(p.args[1], targets.models) }.getOrNull() ?: return@installOneAfter
-                    if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log(
+                    val media = runCatching { HostMediaSelection.fromModel(p.arg(1), targets.models) }.getOrNull() ?: return@installOneAfter
+                    if (io.github.xblocker.BuildConfig.DEBUG) bridge.log(
                         "XBlocker.Media: viewer options size=${list.size} added=true type=${media.type}")
-                    p.result = toImmutableMethod.invoke(null, list + saveOption)
+                    p.setResult(toImmutableMethod.invoke(null, list + saveOption))
                 }
             }
             // Top-right glass dropdown menu: append "Save all (N)" directly below "Save" on multi-media posts.
             val popupRowMethod = targets.mediaPopupRow?.let { runCatching { DexMethod(it).getMethodInstance(loader) }.getOrNull() }
             if (mediaMenuHooked && popupRowMethod != null) {
                 installOneAfter(targets.mediaPopupRow) { p ->
-                    if (p.hasThrowable() || emittingPopupAllRow.get() == true) return@installOneAfter
-                    val changed = p.args.getOrNull(13) as? Int ?: return@installOneAfter
+                    if (p.throwable != null || emittingPopupAllRow.get() == true) return@installOneAfter
+                    val changed = p.argOrNull(13) as? Int ?: return@installOneAfter
                     if ((changed and 1) != 0) return@installOneAfter
-                    val onClick = p.args.getOrNull(1) ?: return@installOneAfter
+                    val onClick = p.argOrNull(1) ?: return@installOneAfter
                     val binding = bindingOf(onClick, 0) ?: return@installOneAfter
                     val post = postContextOf(binding) ?: return@installOneAfter
                     if (post.items.size < 2) return@installOneAfter
                     val saveAll = saveAllCallback(binding)
-                    val args = p.args.clone()
+                    val args = p.copyArgs()
                     args[0] = labelSaveAll(post.items.size)
                     args[1] = saveAll
                     // Clear Compose changed flags for param 0 (text) & param 1 (onClick) while keeping force bit 0 clear.
                     args[13] = changed and 0x7E.inv()
-                    if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log(
+                    if (io.github.xblocker.BuildConfig.DEBUG) bridge.log(
                         "XBlocker.Media: popup saveAll emitted count=${post.items.size} author=@${post.user?.handle}")
                     emittingPopupAllRow.set(true)
                     try {
@@ -256,7 +258,7 @@ internal class MediaDownloadHook(
                 val actionClickField = actionClass.declaredFields.firstOrNull { !Modifier.isStatic(it.modifiers) && it.type == function0 }?.apply { isAccessible = true }
                 if (actionIconField != null && actionClickField != null) {
                     installOne(targets.mediaTrayRender) { p ->
-                        val items = p.args.getOrNull(1) as? List<*> ?: return@installOne
+                        val items = p.argOrNull(1) as? List<*> ?: return@installOne
                         var saveIndex = -1
                         var saveBinding: Binding? = null
                         var saveIcon: Any? = null
@@ -280,28 +282,28 @@ internal class MediaDownloadHook(
                         val updated = ArrayList<Any?>(items.size + 1)
                         updated.addAll(items)
                         updated.add(saveIndex + 1, extra)
-                        p.args[1] = updated
+                        p.setArg(1, updated)
                     }
                 }
             }
         }
         installOne(targets.photoSheet) { p ->
-            val original = unwrap(p.args[1])
+            val original = unwrap(p.arg(1) ?: return@installOne)
             if (model(original) == null) return@installOne
-            val dismiss = p.args[2]
-            p.args[1] = wrap(original, Binding({ model(original) }, { invoke0.invoke(dismiss) }, false, { listOf(original, p.args.getOrNull(0), dismiss) }))
+            val dismiss = p.arg(2) ?: return@installOne
+            p.setArg(1, wrap(original, Binding({ model(original) }, { invoke0.invoke(dismiss) }, false, { listOf(original, p.argOrNull(0), dismiss) })))
         }
         installOne(targets.photoPopup) { p ->
-            val original = unwrap(p.args[2])
+            val original = unwrap(p.arg(2) ?: return@installOne)
             if (model(original) == null) return@installOne
-            val dismiss = p.args[1]
+            val dismiss = p.arg(1) ?: return@installOne
             val download = targets.photoDownloadEnum?.let { loader.loadClass(it).enumConstants?.singleOrNull { value -> (value as? Enum<*>)?.name == "Download" } }
                 ?: return@installOne
             val callback = wrap(original, Binding({ model(original) }, { invoke0.invoke(dismiss) }, false,
-                { listOf(original, p.args.getOrNull(3), dismiss) })) { it === download }
-            val options = p.args[3] as List<*>
-            p.args[2] = callback
-            if (download !in options) p.args[3] = options + download
+                { listOf(original, p.argOrNull(3), dismiss) })) { it === download }
+            val options = p.arg(3) as List<*>
+            p.setArg(2, callback)
+            if (download !in options) p.setArg(3, options + download)
         }
         val nativeIcon = targets.downloadIconField?.let { descriptor -> runCatching {
             DexField(descriptor).getFieldInstance(loader).apply { isAccessible = true }.get(null)
@@ -314,9 +316,9 @@ internal class MediaDownloadHook(
             val idField = DexField(requireNotNull(targets.itemIdField)).getFieldInstance(loader).apply { isAccessible = true }
             val toImmutable = requireNotNull(toImmutableMethod)
             installOne(targets.sheetRender) { p ->
-                val original = p.args[1]
+                val original = p.arg(1) ?: return@installOne
                 val binding = bindingOf(original, 0) ?: return@installOne
-                val items = (p.args[0] as List<*>).filterNot {
+                val items = (p.arg(0) as List<*>).filterNot {
                     binding.video && runCatching { (idField.get(it) as? Enum<*>)?.name == "DownloadVideo" }.getOrDefault(false)
                 }
                 if (items.any { runCatching { idField.get(it) == ACTION }.getOrDefault(false) }) return@installOne
@@ -337,18 +339,18 @@ internal class MediaDownloadHook(
                         idField.declaringClass.isInstance(value) && idField.get(value) == ACTION_ALL
                     }
                 } else singleCallback
-                p.args[0] = updated
-                p.args[1] = callback
+                p.setArg(0, updated)
+                p.setArg(1, callback)
             }
         }
-        val badgeOverlay = SavedMediaBadgeOverlay(context, loader, targets, main, function1, unit, ::chinese)
+        val badgeOverlay = SavedMediaBadgeOverlay(bridge, context, app, loader, targets, main, function1, unit, ::chinese)
         if (runCatching { badgeOverlay.install() }.getOrDefault(false)) {
             savedBadge = badgeOverlay
             installed++
         }
         targets.profile?.let { profile ->
             runCatching {
-                ProfileMediaHook(context, loader, profile, nativeIcon, profileIncludeReposts) {
+                ProfileMediaHook(bridge, context, loader, profile, nativeIcon, profileIncludeReposts) {
                     savedBadge?.scheduleRefresh(4_000L)
                     savedBadge?.scheduleRefresh(12_000L)
                     savedBadge?.scheduleRefresh(25_000L)
@@ -357,24 +359,25 @@ internal class MediaDownloadHook(
             }
                 .onFailure {
                     logOnce(it)
-                    XposedBridge.log("XBlocker.Profile: install skipped: ${it.javaClass.simpleName}")
+                    bridge.log("XBlocker.Profile: install skipped: ${it.javaClass.simpleName}")
                 }
         }
         installOne(targets.popupRow) { p ->
-            if (bindingOf(p.args[1], 0) != null && hasDownloadAction(p.args[1])) p.args[0] = label(false)
+            val callback = p.arg(1) ?: return@installOne
+            if (bindingOf(callback, 0) != null && hasDownloadAction(callback)) p.setArg(0, label(false))
         }
         // In older builds the photo menu is inlined. Preserve its localized Save label and
         // intercept only the joint Download action and selected-image evidence.
         targets.legacyRows.forEach { descriptor -> installOne(descriptor) { p ->
-            val callback = p.args[1]
+            val callback = p.arg(1) ?: return@installOne
             if (isOwnProxy(callback) || !hasDownloadAction(callback)) return@installOne
             val selected = model(callback) ?: return@installOne
             if (HostMediaSelection.fromModel(selected, targets.models)?.type != "image") return@installOne
             val binding = Binding({ model(callback) }, { dismissCapturedPopup(callback) }, false, { listOf(callback) })
-            p.args[1] = wrap(callback, binding, zeroArgs = true) { true }
+            p.setArg(1, wrap(callback, binding, zeroArgs = true) { true })
         } }
         status = if (installed > 0) "native_menus:$installed/${resolution.report.optString("mode")}" else "no_compatible_menu"
-        XposedBridge.log("XBlocker.Media: $status")
+        bridge.log("XBlocker.Media: $status")
     }
 
     private fun unwrap(value: Any): Any = if (isOwnProxy(value)) (Proxy.getInvocationHandler(value) as ActionHandler).original else value
@@ -449,7 +452,7 @@ internal class MediaDownloadHook(
         // Save under the tweet author's folder when the viewer state exposes it, like "download all".
         val post = postContextOf(binding)
         val user = post?.user
-        if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log("XBlocker.Media: viewer author=@${
+        if (io.github.xblocker.BuildConfig.DEBUG) bridge.log("XBlocker.Media: viewer author=@${
             user?.handle ?: "null"} source=${if (binding.cachedFromViewer) "viewer" else if (user != null) "profile" else "none"} mediaId=${media.mediaId} type=${media.type}")
         val folder = user?.let { "${it.id}(@${it.handle})" }
         val dedupeKey = "${media.tweetId}_${media.mediaId}_${folder.orEmpty()}"
@@ -495,7 +498,7 @@ internal class MediaDownloadHook(
             toast(if (chinese()) "该帖子媒体正在保存中" else "Already saving this post's media", Toast.LENGTH_SHORT)
             return true
         }
-        if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log(
+        if (io.github.xblocker.BuildConfig.DEBUG) bridge.log(
             "XBlocker.Media: downloadAll count=${items.size} author=@${user?.handle ?: "null"}")
         worker.execute {
             val pendingToast = Runnable {
@@ -595,9 +598,9 @@ internal class MediaDownloadHook(
         quietNotification: Boolean = false,
         summaryCount: Int = 1,
     ): StageOutcome {
-        val bridge = Uri.parse(BRIDGE_URI)
+        val providerUri = Uri.parse(BRIDGE_URI)
         val prepare = try {
-            context.contentResolver.call(bridge, "prepareMediaDownload", null, requestBundle)
+            context.contentResolver.call(providerUri, "prepareMediaDownload", null, requestBundle)
         } catch (e: IllegalArgumentException) {
             if (e.message?.contains("Unknown bridge operation") == true) return StageOutcome.FALLBACK_TO_WORKER
             return StageOutcome.BRIDGE_UNAVAILABLE
@@ -708,7 +711,7 @@ internal class MediaDownloadHook(
         }
         if (downloadedMime != null) {
             val commit = runCatching {
-                context.contentResolver.call(bridge, "commitMediaDownload", null, Bundle().apply {
+                context.contentResolver.call(providerUri, "commitMediaDownload", null, Bundle().apply {
                     putString("token", token)
                     putString("mime", downloadedMime)
                     putBoolean("quiet", quietNotification)
@@ -720,19 +723,19 @@ internal class MediaDownloadHook(
                 if (!silent) toast(if (chinese()) "已保存到 $savedDest" else "Saved to $savedDest")
                 return StageOutcome.SAVED
             }
-            abortStaging(bridge, token, rateLimited = false, recordFailure = false)
+            abortStaging(providerUri, token, rateLimited = false, recordFailure = false)
             val reason = commit?.getString("message")?.takeIf { it.isNotEmpty() }
             if (!silent) toast(if (chinese()) "保存失败${reason?.let { "：$it" }.orEmpty()}" else "Save failed${reason?.let { ": $it" }.orEmpty()}")
             return StageOutcome.HANDLED
         }
         val shouldFallback = (lastError is IOException && httpFailureCode !in 400..499) || lastError is SecurityException
-        if (io.github.xblocker.BuildConfig.DEBUG) XposedBridge.log(
+        if (io.github.xblocker.BuildConfig.DEBUG) bridge.log(
             "XBlocker.Media: staged download failed fallback=$shouldFallback error=${lastError?.javaClass?.simpleName}: ${lastError?.message?.take(120)}")
         if (shouldFallback) {
-            abortStaging(bridge, token, rateLimited = false, recordFailure = false)
+            abortStaging(providerUri, token, rateLimited = false, recordFailure = false)
             return StageOutcome.FALLBACK_TO_WORKER
         }
-        abortStaging(bridge, token, rateLimited = rateLimited, recordFailure = true)
+        abortStaging(providerUri, token, rateLimited = rateLimited, recordFailure = true)
         val message = lastError?.message?.take(120) ?: lastError?.javaClass?.simpleName ?: "unknown"
         if (!silent) toast(if (chinese()) "媒体下载失败：$message" else "Media download failed: $message")
         return StageOutcome.HANDLED
@@ -772,16 +775,12 @@ internal class MediaDownloadHook(
         activeToast = Toast.makeText(context, text, duration).also { it.show() }
     }
     private fun chinese() = context.resources.configuration.locales[0].language == "zh"
-    private fun logOnce(error: Throwable) { if (!loggedError) { loggedError = true; XposedBridge.log("XBlocker.Media: menu skipped: ${error.javaClass.simpleName}") } }
-    private fun hook(method: Method, action: (XC_MethodHook.MethodHookParam) -> Unit) {
-        XposedBridge.hookMethod(method, object : XC_MethodHook() {
-            override fun beforeHookedMethod(p: MethodHookParam) { runCatching { action(p) }.onFailure(::logOnce) }
-        })
+    private fun logOnce(error: Throwable) { if (!loggedError) { loggedError = true; bridge.log("XBlocker.Media: menu skipped: ${error.javaClass.simpleName}") } }
+    private fun hook(method: Method, action: (BeforeCall) -> Unit) {
+        bridge.hookBefore(method) { p -> runCatching { action(p) }.onFailure(::logOnce) }
     }
-    private fun hookAfter(method: Method, action: (XC_MethodHook.MethodHookParam) -> Unit) {
-        XposedBridge.hookMethod(method, object : XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) { runCatching { action(p) }.onFailure(::logOnce) }
-        })
+    private fun hookAfter(method: Method, action: (AfterCall) -> Unit) {
+        bridge.hookAfter(method) { p -> runCatching { action(p) }.onFailure(::logOnce) }
     }
     private companion object {
         const val ACTION = "io.github.bileizhen.xblocker.DOWNLOAD_MEDIA"

@@ -22,7 +22,7 @@ class XposedScopeTest {
     private val callbackDescriptor = "io.github.libxposed.service.IXposedScopeCallback"
     private val packages = listOf("com.twitter.android", "com.android.systemui")
 
-    @Test fun apkDeclaresDynamicModernScopeAndRetainsLegacyEntry() {
+    @Test fun apkDeclaresDynamicModernScopeAndIsolatesLegacyEntry() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         ZipFile(context.applicationInfo.sourceDir).use { apk ->
             if (BuildConfig.FPA_COMPAT) {
@@ -36,12 +36,12 @@ class XposedScopeTest {
                 apk.getInputStream(apk.getEntry("META-INF/xposed/module.prop")).use(::load)
             }
             assertEquals("101", props.getProperty("minApiVersion"))
-            assertEquals("101", props.getProperty("targetApiVersion"))
+            assertEquals("102", props.getProperty("targetApiVersion"))
             assertEquals("false", props.getProperty("staticScope"))
             val entry = apk.getInputStream(apk.getEntry("META-INF/xposed/java_init.list"))
                 .bufferedReader().use { it.readText().trim() }
             assertEquals("io.github.xblocker.hook.ModernXHook", entry)
-            assertNotNull(apk.getEntry("assets/xposed_init"))
+            assertNull(apk.getEntry("assets/xposed_init"))
         }
     }
 
