@@ -213,8 +213,34 @@ internal class MediaDownloadHook(
                     p.setArg(optionsIndex, toImmutableMethod.invoke(null, options + saveOption))
                 }
             }
-            mediaMenuHooked = installOne(targets.mediaPopup) { p -> wrapMediaSave(p, 3, 1, 4, false) } || mediaMenuHooked
-            mediaMenuHooked = installOne(targets.mediaTray) { p -> wrapMediaSave(p, 2, 0, 4, true) } || mediaMenuHooked
+            // In 12.53+, options is always at (argCount - 3), immediately before (Composer, int);
+            // X 12.54+ appended extra Function0 callbacks (ShowOriginalText/TranslateText) after
+            // onSave, so saveIndex/dismissIndex remain (3, 1) for popup and (2, 0) for tray while
+            // optionsIndex shifts dynamically from 4 to 6. If X ever inserts a callback before
+            // onSave, fall back to scanning Function0 slots for the one capturing the media model.
+            fun resolveSaveIndex(p: BeforeCall, preferred: Int, firstCallback: Int, lastExclusive: Int): Int {
+                p.argOrNull(preferred)?.let { if (model(unwrap(it)) != null) return preferred }
+                val matches = (firstCallback until lastExclusive).filter { idx ->
+                    idx != preferred && p.argOrNull(idx)?.let {
+                        function0.isInstance(it) && model(unwrap(it)) != null
+                    } == true
+                }
+                return matches.singleOrNull() ?: preferred
+            }
+            mediaMenuHooked = installOne(targets.mediaPopup) { p ->
+                val optionsIndex = p.argCount - 3
+                if (optionsIndex > 3) {
+                    val saveIndex = resolveSaveIndex(p, 3, 2, optionsIndex)
+                    wrapMediaSave(p, saveIndex, 1, optionsIndex, false)
+                }
+            } || mediaMenuHooked
+            mediaMenuHooked = installOne(targets.mediaTray) { p ->
+                val optionsIndex = p.argCount - 3
+                if (optionsIndex > 2) {
+                    val saveIndex = resolveSaveIndex(p, 2, 1, optionsIndex - 1)
+                    wrapMediaSave(p, saveIndex, 0, optionsIndex, true)
+                }
+            } || mediaMenuHooked
             if (mediaMenuHooked && toImmutableMethod != null) {
                 installOneAfter(targets.mediaOptions) { p ->
                     val list = p.result as? List<*> ?: return@installOneAfter

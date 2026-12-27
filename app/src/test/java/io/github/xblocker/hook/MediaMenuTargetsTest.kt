@@ -75,4 +75,41 @@ class MediaMenuTargetsTest {
         assertEquals(false, unified.copy(mediaMenuEnum = null).capabilities()["photoMenus"])
         assertEquals(false, unified.copy(mediaMenuEnum = null).capabilities()["videoMenus"])
     }
+    @Test fun unifiedMediaViewerMenu1254SignaturesRoundTripAndSchemaVersionBumped() {
+        val unified1254 = targets().copy(
+            models = MediaModelSchema(
+                listOf(
+                    MediaModelClass("com.x.models.v4", "image", "MediaContentImage(", listOf(MediaModelField("com.x.models.v4", "b", "java.lang.String"))),
+                    MediaModelClass("com.x.models.y4", "video", "MediaContentVideo(", listOf(MediaModelField("com.x.models.y4", "b", "java.lang.String"))),
+                    MediaModelClass("com.x.models.s4", "gif", "MediaContentGif(", listOf(MediaModelField("com.x.models.s4", "b", "java.lang.String"))),
+                ),
+                listOf(MediaModelClass("com.x.models.media.e3", "variant", "MediaVariant(", listOf(MediaModelField("com.x.models.media.e3", "a", "java.lang.String")))),
+            ),
+            videoMenus = emptyList(),
+            photoSheet = "Lcom/x/media/o5;->e(Ljava/util/List;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;I)V",
+            photoPopup = null,
+            popupRow = null,
+            legacyRows = emptyList(),
+            mediaMenuEnum = "com.x.media.u1",
+            mediaOptions = "Lcom/x/media/p0;->s(ZLcom/x/models/c5;Lcom/x/media/u1;)Lkotlinx/collections/immutable/d;",
+            mediaPopup = "Lcom/x/media/p0;->f(ZLkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlinx/collections/immutable/d;Landroidx/compose/runtime/Composer;I)V",
+            mediaTray = "Lcom/x/media/p0;->g(Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lcom/x/media/o1;Lkotlinx/collections/immutable/d;Landroidx/compose/runtime/Composer;I)V",
+            mediaPopupRow = "Lcom/x/ui/common/ports/menu/c;->a(Ljava/lang/String;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Lcom/x/icons/b;ZLandroidx/compose/ui/graphics/z;ZZZZLjava/lang/String;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;III)V",
+            mediaTrayRender = "Lcom/x/ui/immersive/chrome/v2;->a(Lkotlin/jvm/functions/Function0;Ljava/util/List;Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;II)V",
+            mediaTrayActionCtor = "Lcom/x/ui/immersive/chrome/o2;-><init>(Lcom/x/icons/b;Ljava/lang/String;Lkotlin/jvm/functions/Function0;)V",
+        )
+        assertEquals(unified1254, MediaMenuTargets.fromJson(unified1254.toJson()))
+        assertTrue(unified1254.mediaMenuReady)
+        assertTrue(unified1254.photoReady)
+        assertTrue(unified1254.videoReady)
+        val capabilities = unified1254.capabilities()
+        assertEquals(true, capabilities["photoMenus"])
+        assertEquals(true, capabilities["videoMenus"])
+        assertEquals(true, capabilities["popupRow"])
+        assertEquals(true, capabilities["sheetItems"])
+        assertEquals(true, capabilities["sheetRender"])
+        assertEquals(true, capabilities["mediaModels"])
+        val schemaField = MediaMenuLocator::class.java.getDeclaredField("SCHEMA").apply { isAccessible = true }
+        assertTrue("SCHEMA must be bumped past 16 to invalidate cached 12.54 partial scans", schemaField.getInt(null) >= 17)
+    }
 }

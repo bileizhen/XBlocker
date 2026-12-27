@@ -182,7 +182,7 @@ internal data class MediaMenuResolution(val targets: MediaMenuTargets?, val repo
 
 /** Discovers behavior and shapes, not obfuscated names or a host-version allowlist. */
 internal object MediaMenuLocator {
-    private const val SCHEMA = 16
+    private const val SCHEMA = 17
     private const val PREFS = "xblocker_media_dexkit"
     private const val COMPOSER = "androidx.compose.runtime.Composer"
     private const val MODIFIER = "androidx.compose.ui.Modifier"
@@ -287,6 +287,7 @@ internal object MediaMenuLocator {
             m.declaredClass?.methods?.any { candidate -> candidate.paramTypeNames.any { it in models.modelClasses } } == true
         }
         val photoSheet = photos.unique()
+            ?: photos.filter { m -> m.declaredClassName.startsWith("com.x.media.") }.unique()
         val galleryOwners = photos.map { it.declaredClassName }.distinct()
         val popup = methods(listOf("boolean", F0, F1, "java.util.List", COMPOSER, "int")).filter { it.declaredClassName in galleryOwners }.unique()
         val enums = bridges.flatMap { b -> b.findMethod { matcher {
@@ -294,25 +295,37 @@ internal object MediaMenuLocator {
         } } }.map { it.declaredClassName }.distinct().singleOrNull()
         // Unified fullscreen media viewer menu (12.53+): LoadIn4k/Quality/Save/Speed enum with
         // an option builder, a dropdown popup for photos/GIFs, and a bottom tray for videos.
+        // X 12.54+ added TranslateText/ShowOriginalText photo-translation entries, expanding
+        // mediaOptions to 3 args (boolean, MediaContent, MenuOption?) and mediaPopup/mediaTray to
+        // 5 Function0 callbacks; match both 12.53 and 12.54+ shapes generically.
         val mediaMenuEnum = bridges.flatMap { b -> b.findMethod { matcher {
             name = "<clinit>"; usingStrings(listOf("LoadIn4k", "Quality", "Save", "Speed"), StringMatchType.Equals)
         } } }.map { it.declaredClassName }.distinct().singleOrNull()
         val mediaOptionsMethod = if (mediaMenuEnum != null && immutableType != null) {
-            methods(listOf("boolean", null), immutableType).filter { m ->
+            (methods(listOf("boolean", null), immutableType) +
+                methods(listOf("boolean", null, mediaMenuEnum), immutableType)).filter { m ->
                 m.paramTypeNames.getOrNull(1) != "java.lang.Object" &&
                     m.usingFields.any { it.field.declaredClassName == mediaMenuEnum }
-            }.singleOrNull()
+            }.distinctBy { it.descriptor }.singleOrNull()
         } else null
         val mediaOptions = mediaOptionsMethod?.descriptor
         val mediaMenuOwner = mediaOptionsMethod?.declaredClassName
         val mediaPopup = if (mediaMenuEnum != null && immutableType != null) {
-            methods(listOf("boolean", F0, F0, F0, immutableType, COMPOSER, "int"))
-                .let { list -> if (mediaMenuOwner != null) list.filter { it.declaredClassName == mediaMenuOwner } else list }
+            val candidates = (3..6).flatMap { f0Count ->
+                methods(listOf("boolean") + List(f0Count) { F0 } + listOf(immutableType, COMPOSER, "int"))
+            }.distinctBy { it.descriptor }
+            (if (mediaMenuOwner != null) candidates.filter { it.declaredClassName == mediaMenuOwner } else candidates)
                 .unique()
         } else null
         val mediaTray = if (mediaMenuEnum != null && immutableType != null) {
-            methods(listOf(F0, F0, F0, null, immutableType, COMPOSER, "int"))
-                .let { list -> if (mediaMenuOwner != null) list.filter { it.declaredClassName == mediaMenuOwner } else list }
+            val candidates = (3..6).flatMap { f0Count ->
+                methods(List(f0Count) { F0 } + listOf(null, immutableType, COMPOSER, "int"))
+            }.filter { m ->
+                val stateType = m.paramTypeNames.getOrNull(m.paramCount - 4)
+                stateType != null && stateType != F0 && stateType != "boolean" &&
+                    stateType != "int" && stateType != COMPOSER
+            }.distinctBy { it.descriptor }
+            (if (mediaMenuOwner != null) candidates.filter { it.declaredClassName == mediaMenuOwner } else candidates)
                 .unique()
         } else null
         val mediaPopupRow = if (mediaPopup != null && icon != null) {
@@ -503,11 +516,12 @@ internal object MediaMenuLocator {
                     .singleOrNull()
         }
         val profileMenuModel = profileAction?.let { action ->
-            bridges.flatMap { b -> b.findMethod { matcher {
-                name = "<init>"
-                paramTypes(listOf(action.declaredClassName, action.declaredClassName, action.declaredClassName,
-                    action.declaredClassName, action.declaredClassName, profileImmutableType))
-            } } }.map { it.declaredClassName }.distinct().singleOrNull()
+            (5..7).flatMap { itemCount ->
+                bridges.flatMap { b -> b.findMethod { matcher {
+                    name = "<init>"
+                    paramTypes(List(itemCount) { action.declaredClassName } + profileImmutableType)
+                } } }
+            }.map { it.declaredClassName }.distinct().singleOrNull()
         }
         val profileMenuRenderer = profileMenuModel?.let { model ->
             methods(listOf(model, F1, F1, MODIFIER, null, null, null, "long", null, null, null, null, null, null,
@@ -515,6 +529,16 @@ internal object MediaMenuLocator {
                 ?: profileListRow?.declaredClass?.methods.orEmpty().filter {
                     Modifier.isStatic(it.modifiers) && it.returnTypeName == "void" && it.paramCount >= 10 &&
                         it.paramTypeNames.take(4) == listOf(model, F1, F1, MODIFIER) && COMPOSER in it.paramTypeNames
+                }.distinctBy { it.descriptor }.singleOrNull()
+                ?: bridges.flatMap { b -> b.findMethod {
+                    searchPackages("com.x")
+                    matcher {
+                        modifiers(Modifier.STATIC)
+                        returnType = "void"
+                        paramCount(10..24)
+                    }
+                } }.filter {
+                    it.paramTypeNames.take(4) == listOf(model, F1, F1, MODIFIER) && COMPOSER in it.paramTypeNames
                 }.distinctBy { it.descriptor }.singleOrNull()
         }
         val profile = if (profileButton != null && profileButtonCtor != null && profileRows.isNotEmpty() &&
