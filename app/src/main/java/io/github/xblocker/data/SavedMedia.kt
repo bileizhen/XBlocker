@@ -42,31 +42,49 @@ internal object SavedMediaLibrary {
     fun savedMediaIds(context: Context): Set<String> {
         if (Build.VERSION.SDK_INT < 29) return emptySet()
         val ids = LinkedHashSet<String>()
-        if (MediaStorage.hasAllFilesAccess(context)) {
-            collectMediaIdsFromDirectory(MediaStorage.rootDir(), ids)
-            collectMediaIdsFromDirectory(MediaStorage.legacyDir(), ids)
-            return ids
+        val hasAllFiles = runCatching { MediaStorage.hasAllFilesAccess(context) }.getOrDefault(false)
+        if (hasAllFiles) {
+            val readable = collectMediaIdsFromDirectories(
+                listOf(MediaStorage.rootDir(), MediaStorage.legacyDir()),
+                ids,
+            )
+            if (readable) return ids
         }
         collectMediaIdsFromMediaStore(context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, DCIM_PREFIX, ids)
         collectMediaIdsFromMediaStore(context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, DCIM_PREFIX, ids)
         collectMediaIdsFromMediaStore(context, MediaStore.Downloads.EXTERNAL_CONTENT_URI, LEGACY_PREFIX, ids)
-        ids += io.github.xblocker.download.MediaDownloadLedger(context).allMediaIds()
+        runCatching { ids += io.github.xblocker.download.MediaDownloadLedger(context).allMediaIds() }
         return ids
     }
 
-    private fun collectMediaIdsFromDirectory(root: File, out: MutableSet<String>) {
-        if (!root.exists() || !root.isDirectory) return
-        val entries = root.listFiles() ?: return
+    internal fun collectMediaIdsFromDirectories(roots: Iterable<File>, out: MutableSet<String>): Boolean {
+        var allReadable = true
+        for (root in roots) {
+            if (!collectMediaIdsFromDirectory(root, out)) {
+                allReadable = false
+            }
+        }
+        return allReadable
+    }
+
+    internal fun collectMediaIdsFromDirectory(root: File, out: MutableSet<String>): Boolean {
+        val exists = runCatching { root.exists() }.getOrDefault(false)
+        if (!exists) return true
+        val isDir = runCatching { root.isDirectory }.getOrDefault(false)
+        if (!isDir) return false
+        val entries = runCatching { root.listFiles() }.getOrNull() ?: return false
         for (entry in entries) {
-            if (entry.name.startsWith(".")) continue
-            if (entry.isFile) {
-                MediaDownloadPolicy.extractMediaIdFromFilename(entry.name)?.let(out::add)
-            } else if (entry.isDirectory) {
-                entry.list()?.forEach { childName ->
+            val name = runCatching { entry.name }.getOrNull() ?: continue
+            if (name.startsWith(".")) continue
+            if (runCatching { entry.isFile }.getOrDefault(false)) {
+                MediaDownloadPolicy.extractMediaIdFromFilename(name)?.let(out::add)
+            } else if (runCatching { entry.isDirectory }.getOrDefault(false)) {
+                runCatching { entry.list() }.getOrNull()?.forEach { childName ->
                     MediaDownloadPolicy.extractMediaIdFromFilename(childName)?.let(out::add)
                 }
             }
         }
+        return true
     }
 
     private fun collectMediaIdsFromMediaStore(
@@ -82,14 +100,19 @@ internal object SavedMediaLibrary {
                 "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0",
                 arrayOf("$prefix%"), null,
             )
+        }.getOrNull() ?: runCatching {
+            context.contentResolver.query(collection, projection, null, null, null)
         }.getOrNull() ?: return
-        resolved.use { cursor ->
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-            val pathCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
-            while (cursor.moveToNext()) {
-                val path = cursor.getString(pathCol).orEmpty()
-                if (!path.startsWith(prefix)) continue
-                MediaDownloadPolicy.extractMediaIdFromFilename(cursor.getString(nameCol).orEmpty())?.let(out::add)
+        runCatching {
+            resolved.use { cursor ->
+                val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                if (nameCol < 0 || pathCol < 0) return@use
+                while (cursor.moveToNext()) {
+                    val path = cursor.getString(pathCol).orEmpty()
+                    if (!path.startsWith(prefix)) continue
+                    MediaDownloadPolicy.extractMediaIdFromFilename(cursor.getString(nameCol).orEmpty())?.let(out::add)
+                }
             }
         }
     }

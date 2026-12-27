@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Repatching/reinstalling X can replace its UID while this app stays alive.
         io.github.xblocker.data.BridgeVisibility.grant(this)
+        io.github.xblocker.data.RemoteConfigSync.syncConfigAsync(this)
+        io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(this)
         io.github.xblocker.data.PullSyncClient.pullAsync(this)
         io.github.xblocker.data.CloudSync.syncIfStale(this)
     }

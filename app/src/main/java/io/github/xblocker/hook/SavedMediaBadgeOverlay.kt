@@ -20,9 +20,139 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure-JVM testable saved-media ID index backing [SavedMediaBadgeOverlay].
+ * Handles coalesced asynchronous refreshes, immediate in-process `markSaved`, grace-window
+ * preservation against stale snapshots, and deterministic capping for local cache writes.
+ */
+internal class SavedMediaIndex(
+    private val executor: Executor,
+    private val localCacheWriter: (String) -> Unit,
+    private val onChanged: (Int) -> Unit = {},
+    private val onError: (Throwable) -> Unit = {},
+    private val clockMs: () -> Long = ::safeElapsedRealtimeMs,
+) {
+    private data class RefreshRequest(val provider: () -> String?, val persistToLocal: Boolean)
+
+    private val savedIds = ConcurrentHashMap.newKeySet<String>()
+    private val recentLocalSaves = ConcurrentHashMap<String, Long>()
+    private val refreshing = AtomicBoolean(false)
+    private val pendingRefresh = AtomicReference<RefreshRequest?>(null)
+
+    fun contains(mediaId: String): Boolean = savedIds.contains(mediaId)
+
+    fun size(): Int = savedIds.size
+
+    fun snapshot(): Set<String> = savedIds.toSet()
+
+    fun markSaved(mediaId: String) {
+        if (mediaId.isEmpty()) return
+        recentLocalSaves[mediaId] = clockMs()
+        if (savedIds.add(mediaId)) {
+            onChanged(savedIds.size)
+        }
+        executor.execute {
+            runCatching {
+                val sorted = savedIds.asSequence()
+                    .filter { it.isNotEmpty() }
+                    .sortedWith(ID_ORDER)
+                    .toList()
+                val capped = if (sorted.size > RemoteConfigContract.MAX_SAVED_MEDIA_IDS) {
+                    val tail = sorted.takeLast(RemoteConfigContract.MAX_SAVED_MEDIA_IDS).toMutableList()
+                    if (mediaId !in tail) {
+                        tail[0] = mediaId
+                    }
+                    tail
+                } else {
+                    sorted
+                }
+                localCacheWriter(capped.joinToString("\n"))
+            }.onFailure(onError)
+        }
+    }
+
+    fun applyRawIds(raw: String) {
+        executor.execute {
+            runCatching { applyParsedIds(raw) }.onFailure(onError)
+        }
+    }
+
+    fun refresh(provider: () -> String?, persistToLocal: Boolean) {
+        val next = RefreshRequest(provider, persistToLocal)
+        pendingRefresh.updateAndGet { existing ->
+            if (existing == null) next
+            else RefreshRequest(next.provider, existing.persistToLocal || next.persistToLocal)
+        }
+        drainRefresh()
+    }
+
+    private fun drainRefresh() {
+        if (!refreshing.compareAndSet(false, true)) return
+        executor.execute {
+            try {
+                while (true) {
+                    val req = pendingRefresh.getAndSet(null) ?: break
+                    val raw = req.provider() ?: continue
+                    applyParsedIds(raw)
+                    if (req.persistToLocal) {
+                        runCatching { localCacheWriter(raw) }.onFailure(onError)
+                    }
+                }
+            } catch (e: Throwable) {
+                onError(e)
+            } finally {
+                refreshing.set(false)
+                if (pendingRefresh.get() != null) {
+                    drainRefresh()
+                }
+            }
+        }
+    }
+
+    internal fun applyParsedIds(raw: String) {
+        val fresh = HashSet<String>()
+        if (raw.isNotEmpty()) {
+            var start = 0
+            while (start < raw.length) {
+                val end = raw.indexOf('\n', start).let { if (it < 0) raw.length else it }
+                if (end > start) fresh += raw.substring(start, end).trim()
+                start = end + 1
+            }
+            fresh.remove("")
+        }
+        // Preserve very recent in-process saves while disk/remote sync catches up.
+        val cutoff = clockMs() - LOCAL_SAVE_GRACE_MS
+        val iter = recentLocalSaves.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.value < cutoff) iter.remove() else fresh += entry.key
+        }
+        val changed = savedIds.size != fresh.size || !savedIds.containsAll(fresh)
+        if (changed) {
+            savedIds.retainAll(fresh)
+            savedIds.addAll(fresh)
+            // Re-apply any markSaved() call that raced right before retainAll(fresh).
+            for ((id, ts) in recentLocalSaves) {
+                if (ts >= cutoff) savedIds.add(id)
+            }
+            onChanged(savedIds.size)
+        }
+    }
+
+    private companion object {
+        const val LOCAL_SAVE_GRACE_MS = 15_000L
+        val ID_ORDER = compareBy<String>({ it.length }, { it })
+    }
+}
+
+private fun safeElapsedRealtimeMs(): Long =
+    runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
 
 /**
  * Draws a native-looking bottom-right "Saved" indicator on feed/profile/quote media cards for
@@ -56,10 +186,18 @@ internal class SavedMediaBadgeOverlay(
     private val syncExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "XBlocker-saved-index").apply { isDaemon = true }
     }
-    private val savedIds = ConcurrentHashMap.newKeySet<String>()
-    private val recentLocalSaves = ConcurrentHashMap<String, Long>()
+    private val index = SavedMediaIndex(
+        executor = syncExecutor,
+        localCacheWriter = localCacheWriter,
+        onChanged = { count ->
+            bumpRevision()
+            if (BuildConfig.DEBUG) {
+                bridge.log("XBlocker.Media: saved badge index synced count=$count")
+            }
+        },
+        onError = ::logOnce,
+    )
     private val drawProxies = ConcurrentHashMap<String, Any>()
-    private val refreshing = AtomicBoolean(false)
     private val revisionCounter = AtomicInteger(0)
     @Volatile private var loggedError = false
 
@@ -175,7 +313,7 @@ internal class SavedMediaBadgeOverlay(
         }
 
         // Initial zero-wakeup load from L0 remote file / X-local atomic cache.
-        refresh(provider = savedMediaIdsProvider, persistToLocal = false)
+        index.refresh(provider = savedMediaIdsProvider, persistToLocal = false)
         if (BuildConfig.DEBUG) {
             bridge.log("XBlocker.Media: saved badge overlay hooked $rendererDesc")
         }
@@ -184,31 +322,12 @@ internal class SavedMediaBadgeOverlay(
 
     /** Immediately marks a user-downloaded media ID in memory and persists it to X-local cache. */
     fun markSaved(mediaId: String) {
-        if (mediaId.isEmpty()) return
-        recentLocalSaves[mediaId] = SystemClock.elapsedRealtime()
-        val added = savedIds.add(mediaId)
-        if (added) {
-            bumpRevision()
-        }
-        syncExecutor.execute {
-            runCatching {
-                val capped = savedIds.toList().let { list ->
-                    if (list.size > RemoteConfigContract.MAX_SAVED_MEDIA_IDS) {
-                        list.takeLast(RemoteConfigContract.MAX_SAVED_MEDIA_IDS)
-                    } else {
-                        list
-                    }
-                }
-                localCacheWriter(capped.joinToString("\n"))
-            }
-        }
+        index.markSaved(mediaId)
     }
 
     /** Applies fresh saved-media IDs pushed from L0 RemotePreferences / listRemoteFiles() self-heal. */
     fun applyRawIds(raw: String) {
-        syncExecutor.execute {
-            runCatching { applyParsedIds(raw) }.onFailure(::logOnce)
-        }
+        index.applyRawIds(raw)
     }
 
     /** Scheduled ONLY after an explicit user-initiated media download completes/enqueues. */
@@ -217,53 +336,7 @@ internal class SavedMediaBadgeOverlay(
     }
 
     fun refreshAfterUserDownload() {
-        refresh(provider = postDownloadIdsProvider, persistToLocal = true)
-    }
-
-    private fun refresh(provider: () -> String?, persistToLocal: Boolean) {
-        if (!refreshing.compareAndSet(false, true)) return
-        syncExecutor.execute {
-            try {
-                val raw = provider() ?: return@execute
-                applyParsedIds(raw)
-                if (persistToLocal) {
-                    runCatching { localCacheWriter(raw) }
-                }
-            } catch (e: Throwable) {
-                logOnce(e)
-            } finally {
-                refreshing.set(false)
-            }
-        }
-    }
-
-    private fun applyParsedIds(raw: String) {
-        val fresh = HashSet<String>()
-        if (raw.isNotEmpty()) {
-            var start = 0
-            while (start < raw.length) {
-                val end = raw.indexOf('\n', start).let { if (it < 0) raw.length else it }
-                if (end > start) fresh += raw.substring(start, end).trim()
-                start = end + 1
-            }
-            fresh.remove("")
-        }
-        // Preserve very recent in-process saves while disk/remote sync catches up.
-        val cutoff = SystemClock.elapsedRealtime() - LOCAL_SAVE_GRACE_MS
-        val iter = recentLocalSaves.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.value < cutoff) iter.remove() else fresh += entry.key
-        }
-        val changed = savedIds.size != fresh.size || !savedIds.containsAll(fresh)
-        if (changed) {
-            savedIds.retainAll(fresh)
-            savedIds.addAll(fresh)
-            bumpRevision()
-        }
-        if (BuildConfig.DEBUG && changed) {
-            bridge.log("XBlocker.Media: saved badge index synced count=${savedIds.size}")
-        }
+        index.refresh(provider = postDownloadIdsProvider, persistToLocal = true)
     }
 
     private fun bumpRevision() {
@@ -293,7 +366,7 @@ internal class SavedMediaBadgeOverlay(
                     if (scope != null) {
                         drawContentMethod.invoke(scope)
                         observeRevision()
-                        if (savedIds.contains(mediaId)) {
+                        if (index.contains(mediaId)) {
                             runCatching { drawBadge(scope, isVideo) }.onFailure(::logOnce)
                         }
                     }
@@ -433,9 +506,5 @@ internal class SavedMediaBadgeOverlay(
             loggedError = true
             bridge.log("XBlocker.Media: saved badge skipped: ${error.javaClass.simpleName}: ${error.message}")
         }
-    }
-
-    private companion object {
-        const val LOCAL_SAVE_GRACE_MS = 15_000L
     }
 }
