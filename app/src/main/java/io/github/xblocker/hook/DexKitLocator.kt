@@ -177,13 +177,20 @@ object DexKitLocator {
     }
 
     /** Module APK/library paths that do not depend on the host seeing our package metadata. */
-    private fun moduleApkPaths(context: Context): List<String> {
+    internal fun moduleApkPaths(context: Context): List<String> {
         val paths = linkedSetOf<String>()
+        paths += classLoaderApkPaths()
         runCatching {
             val info = context.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0)
             paths += info.sourceDir
             paths += File(info.nativeLibraryDir, "libdexkit.so").absolutePath
         }
+        return paths.toList()
+    }
+
+    /** HMA-safe module APK paths resolved directly from our own ClassLoader without PackageManager. */
+    internal fun classLoaderApkPaths(): List<String> {
+        val paths = linkedSetOf<String>()
         runCatching {
             val url = DexKitLocator::class.java.classLoader?.getResource("META-INF/xposed/module.prop")?.toString()
                 ?: return@runCatching

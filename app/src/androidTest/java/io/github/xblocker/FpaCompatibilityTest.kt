@@ -67,6 +67,22 @@ class FpaCompatibilityTest {
         }
     }
 
+    @Test fun legacyFpaSharedPreferencesMigratesToAtomicCacheFile() {
+        withEmptyCache {
+            val settings = FilterSettings(enabled = true, customRules = "legacy-migrate", whitelist = setOf("vip"))
+            val legacySnapshot = JSONObject()
+                .put("settings", ConfigCodec.encode(settings))
+                .put("cloud", "legacy-cloud")
+                .toString()
+            val prefs = context.getSharedPreferences(HostConfigCache.LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            assertTrue(prefs.edit().putString("snapshot", legacySnapshot).commit())
+
+            val recovered = HostConfigCache(context).read()
+            assertEquals(legacySnapshot, recovered)
+            assertEquals(settings, ConfigCodec.decode(JSONObject(recovered!!).getJSONObject("settings")))
+        }
+    }
+
     @Test fun fpaDoesNotOfferStandardEditionUpdatesOrSystemFocusHooks() {
         assumeTrue(BuildConfig.FPA_COMPAT)
         assertNull(AppUpdates.check())
@@ -76,11 +92,34 @@ class FpaCompatibilityTest {
 
     private fun withEmptyCache(block: () -> Unit) {
         // This is the module test UID, never X's actual private configuration.
-        val prefs = context.getSharedPreferences("xblocker_fpa_config", Context.MODE_PRIVATE)
-        val previous = prefs.getString("snapshot", null)
-        prefs.edit().clear().commit()
-        try { block() } finally {
-            prefs.edit().clear().apply { if (previous != null) putString("snapshot", previous) }.commit()
+        val cacheFile = HostConfigCache.cacheFile(context)
+        val backupFile = java.io.File("${cacheFile.path}.bak")
+        val previousCache = cacheFile.takeIf { it.isFile }?.readBytes()
+        val previousBak = backupFile.takeIf { it.isFile }?.readBytes()
+        cacheFile.delete()
+        backupFile.delete()
+
+        val prefs = context.getSharedPreferences(HostConfigCache.LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        val previousPrefs = prefs.getString("snapshot", null)
+        context.deleteSharedPreferences(HostConfigCache.LEGACY_PREFS_NAME)
+        try {
+            block()
+        } finally {
+            cacheFile.delete()
+            backupFile.delete()
+            if (previousCache != null) {
+                cacheFile.parentFile?.mkdirs()
+                cacheFile.writeBytes(previousCache)
+            }
+            if (previousBak != null) {
+                backupFile.parentFile?.mkdirs()
+                backupFile.writeBytes(previousBak)
+            }
+            context.deleteSharedPreferences(HostConfigCache.LEGACY_PREFS_NAME)
+            if (previousPrefs != null) {
+                context.getSharedPreferences(HostConfigCache.LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putString("snapshot", previousPrefs).commit()
+            }
         }
     }
 }

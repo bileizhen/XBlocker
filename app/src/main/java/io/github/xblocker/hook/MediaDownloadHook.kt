@@ -33,6 +33,9 @@ internal class MediaDownloadHook(
     private val app: Application,
     private val loader: ClassLoader,
     private val profileIncludeReposts: () -> Boolean = { false },
+    private val savedMediaIdsProvider: () -> String? = { null },
+    private val postDownloadIdsProvider: () -> String? = savedMediaIdsProvider,
+    private val localSavedMediaWriter: (String) -> Unit = {},
 ) {
     private val function1 = loader.loadClass("kotlin.jvm.functions.Function1")
     private val function0 = loader.loadClass("kotlin.jvm.functions.Function0")
@@ -343,7 +346,20 @@ internal class MediaDownloadHook(
                 p.setArg(1, callback)
             }
         }
-        val badgeOverlay = SavedMediaBadgeOverlay(bridge, context, app, loader, targets, main, function1, unit, ::chinese)
+        val badgeOverlay = SavedMediaBadgeOverlay(
+            bridge = bridge,
+            context = context,
+            app = app,
+            loader = loader,
+            targets = targets,
+            main = main,
+            function1 = function1,
+            unit = unit,
+            chinese = ::chinese,
+            savedMediaIdsProvider = savedMediaIdsProvider,
+            postDownloadIdsProvider = postDownloadIdsProvider,
+            localCacheWriter = localSavedMediaWriter,
+        )
         if (runCatching { badgeOverlay.install() }.getOrDefault(false)) {
             savedBadge = badgeOverlay
             installed++
@@ -378,6 +394,14 @@ internal class MediaDownloadHook(
         } }
         status = if (installed > 0) "native_menus:$installed/${resolution.report.optString("mode")}" else "no_compatible_menu"
         bridge.log("XBlocker.Media: $status")
+    }
+
+    fun onSavedMediaIdsUpdated(raw: String) {
+        savedBadge?.applyRawIds(raw)
+    }
+
+    fun refreshSavedMediaAfterDownload() {
+        savedBadge?.refreshAfterUserDownload()
     }
 
     private fun unwrap(value: Any): Any = if (isOwnProxy(value)) (Proxy.getInvocationHandler(value) as ActionHandler).original else value
