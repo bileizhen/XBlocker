@@ -24,6 +24,7 @@ data class ConfigEnvelope(
     val updatedAt: Long,
     val payload: JSONObject,
     val source: String? = null,
+    val pullSecret: String = "",
 ) {
     val payloadJson: String get() = payload.toString()
 }
@@ -67,6 +68,7 @@ object RemoteConfigContract {
         updatedAt: Long,
         payloadJson: String,
         source: String? = null,
+        pullSecret: String? = null,
     ): String {
         require(instanceId.isNotBlank()) { "instanceId must not be blank" }
         require(revision >= 0L) { "revision must be non-negative" }
@@ -80,6 +82,9 @@ object RemoteConfigContract {
             .put("payload", payload)
         if (!source.isNullOrBlank()) {
             envelope.put("source", source)
+        }
+        if (!pullSecret.isNullOrBlank()) {
+            envelope.put("pullSecret", pullSecret)
         }
         val serialized = envelope.toString()
         require(serialized.length <= MAX_ENVELOPE_CHARS) {
@@ -99,6 +104,7 @@ object RemoteConfigContract {
         val updatedAt = json.optExactLong("updatedAt")?.takeIf { it >= 0L } ?: return null
         val payload = json.optJSONObject("payload") ?: return null
         val source = (json.opt("source") as? String)?.takeIf { it.isNotBlank() }
+        val pullSecret = (json.opt("pullSecret") as? String)?.takeIf { it.isNotBlank() }.orEmpty()
         return ConfigEnvelope(
             cacheSchema = schema,
             instanceId = instanceId,
@@ -106,6 +112,7 @@ object RemoteConfigContract {
             updatedAt = updatedAt,
             payload = payload,
             source = source,
+            pullSecret = pullSecret,
         )
     }
 

@@ -107,8 +107,10 @@ internal class RemoteConfigLoader(
     }
 
     /**
-     * Performs startup resolution across L0 -> L2 -> optional FPA first-boot fallback -> L3,
-     * and attaches the L0 `OnSharedPreferenceChangeListener` when supported.
+     * Performs startup resolution synchronously across L0 -> L2 -> L3 (NEVER performs cross-process
+     * `ModuleProvider` IPC on X's main thread during `Application.attach()`), attaches the L0
+     * `OnSharedPreferenceChangeListener` when supported, and schedules the one-shot FPA first-boot
+     * snapshot fetch asynchronously on [ioExecutor] ONLY when neither L0 nor L2 exists.
      */
     fun initialize(fpaFirstBootProvider: (() -> String?)? = null): ResolvedConfig {
         val l2 = runCatching { hostConfig.readEnvelope() }.getOrNull()
@@ -127,11 +129,6 @@ internal class RemoteConfigLoader(
                 ConfigFreshness.versionOf(l0),
             )) -> l0.copy(source = HostConfigCache.SOURCE_REMOTE) to true
             l2 != null -> l2 to false
-            fpaFirstBootProvider != null -> {
-                val fetched = runCatching { fpaFirstBootProvider() }.getOrNull()
-                    ?.let { HostConfigCache.extractEnvelopeFromSnapshot(it, source = HostConfigCache.SOURCE_PROVIDER) }
-                if (fetched != null) fetched to true else null to false
-            }
             else -> null to false
         }
 
@@ -142,12 +139,31 @@ internal class RemoteConfigLoader(
             buildSyntheticL3()
         }
 
+        // If L2 won with the same (instanceId, revision) as L0, still capture L0's in-memory pullSecret
+        // (L2 disk cache intentionally strips pullSecret).
+        if (l0 != null) {
+            maybeUpdatePullSecretFromEnvelope(l0)
+        }
+
         if (resolved.isSyntheticL3) {
             synchronized(configLock) {
                 appliedVersion = null
                 appliedConfigSource = HostConfigCache.SOURCE_SYNTHETIC_L3
             }
             onConfigApplied(resolved)
+            // FPA first-boot only: fetch snapshot asynchronously so Application.attach() never blocks.
+            if (l0 == null && l2 == null && fpaFirstBootProvider != null) {
+                ioExecutor.execute {
+                    val fetched = runCatching { fpaFirstBootProvider() }.getOrNull()
+                    if (!fetched.isNullOrBlank()) {
+                        applyExternalSnapshot(
+                            rawSnapshot = fetched,
+                            source = HostConfigCache.SOURCE_PROVIDER,
+                            persistToCache = true,
+                        )
+                    }
+                }
+            }
         }
 
         registerRemoteListener()
@@ -189,7 +205,9 @@ internal class RemoteConfigLoader(
         val files = runCatching { remoteSource.listFiles() }.getOrDefault(emptyArray())
         if (files.isEmpty()) return
 
-        // 1. Config self-heal (handles both monotonic rev increases AND wipe-resets to lower rev).
+        // 1. Config self-heal (handles monotonic rev increases, wipe-resets, and pullSecret recovery).
+        val pointerConfigFile = prefs?.safeGetString(RemoteConfigContract.KEY_CONFIG_FILE)
+            ?.takeIf { it.isNotBlank() && it in files }
         var bestConfigFile: String? = null
         var bestConfigRev = -1L
         for (name in files) {
@@ -211,7 +229,17 @@ internal class RemoteConfigLoader(
             val envelope = readAndParseRemoteConfigFile(fileToRead)
             lastCheckedRemoteConfigFile = fileToRead
             if (envelope != null) {
+                maybeUpdatePullSecretFromEnvelope(envelope)
                 applyEnvelopeLocked(envelope.copy(source = HostConfigCache.SOURCE_REMOTE), persistToCache = true)
+            }
+        }
+        if (pointerConfigFile != null && pointerConfigFile != bestConfigFile && pointerConfigFile != lastCheckedRemoteConfigFile) {
+            val pointerEnv = readAndParseRemoteConfigFile(pointerConfigFile)
+            if (pointerEnv != null) {
+                maybeUpdatePullSecretFromEnvelope(pointerEnv)
+                if (applyEnvelopeLocked(pointerEnv.copy(source = HostConfigCache.SOURCE_REMOTE), persistToCache = true) != null) {
+                    lastCheckedRemoteConfigFile = pointerConfigFile
+                }
             }
         }
 
@@ -282,6 +310,7 @@ internal class RemoteConfigLoader(
                     refreshPullSecretLocked(changedPrefs)
                     val envelope = readRemoteConfigEnvelope(changedPrefs)
                     if (envelope != null) {
+                        maybeUpdatePullSecretFromEnvelope(envelope)
                         applyEnvelopeLocked(
                             envelope.copy(source = HostConfigCache.SOURCE_REMOTE),
                             persistToCache = true,
@@ -415,6 +444,18 @@ internal class RemoteConfigLoader(
             .onFailure { onLog("XBlocker.Media: local saved-media cache write failed: ${it.javaClass.simpleName}") }
     }
 
+    private fun maybeUpdatePullSecretFromEnvelope(envelope: ConfigEnvelope) {
+        val secret = envelope.pullSecret
+        if (secret.isBlank()) return
+        val candidateVersion = ConfigFreshness.versionOf(envelope)
+        synchronized(configLock) {
+            val current = appliedVersion
+            if (current == null || candidateVersion == current || ConfigFreshness.shouldAccept(current, candidateVersion)) {
+                cachedPullSecret = secret
+            }
+        }
+    }
+
     private fun applyEnvelopeLocked(envelope: ConfigEnvelope, persistToCache: Boolean): ResolvedConfig? {
         if (envelope.source == HostConfigCache.SOURCE_SYNTHETIC_L3) return null
         if (!HostConfigCache.isValidPayload(envelope.payload)) return null
@@ -427,10 +468,13 @@ internal class RemoteConfigLoader(
             resolved = resolveUserEnvelope(envelope, candidateVersion)
             appliedVersion = candidateVersion
             appliedConfigSource = resolved.source
+            if (envelope.pullSecret.isNotBlank()) {
+                cachedPullSecret = envelope.pullSecret
+            }
         }
         onConfigApplied(resolved)
         if (persistToCache && !resolved.isSyntheticL3) {
-            hostConfig.saveEnvelopeAsync(envelope)
+            hostConfig.saveEnvelopeAsync(envelope.copy(pullSecret = ""))
         }
         return resolved
     }

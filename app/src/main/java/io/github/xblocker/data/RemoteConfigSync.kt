@@ -52,6 +52,7 @@ object RemoteConfigSync {
                 revision = snap.revision,
                 updatedAt = snap.updatedAt,
                 payloadJson = snap.payloadJson,
+                pullSecret = snap.pullSecret,
             )
             val fileName = RemoteConfigContract.configFileName(snap.revision)
             // 1. Write full immutable config_<rev>.json first (truncated & synced).

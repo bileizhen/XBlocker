@@ -41,6 +41,7 @@ class ZeroBackgroundProtocolTest {
             revision = 9L,
             updatedAt = 1_700_000_000_000L,
             payloadJson = payload,
+            pullSecret = "deadbeef01234567",
         )
         val env = RemoteConfigContract.unwrapEnvelope(wrapped)
         assertNotNull(env)
@@ -50,6 +51,17 @@ class ZeroBackgroundProtocolTest {
         assertEquals(1_700_000_000_000L, env.updatedAt)
         assertEquals("on_open", env.payload.getString("syncMode"))
         assertEquals("foo\nbar", env.payload.getString("cloud"))
+        assertEquals("deadbeef01234567", env.pullSecret)
+
+        // Omitting pullSecret keeps envelope wire-compatible and defaults pullSecret to empty string.
+        val wrappedNoSecret = RemoteConfigContract.wrapEnvelope(
+            instanceId = "inst-1234",
+            revision = 10L,
+            updatedAt = 1_700_000_000_001L,
+            payloadJson = payload,
+        )
+        assertFalse(JSONObject(wrappedNoSecret).has("pullSecret"))
+        assertEquals("", RemoteConfigContract.unwrapEnvelope(wrappedNoSecret)!!.pullSecret)
 
         // Reject wrong schema, missing payload, non-object, negative rev, oversized input.
         assertNull(RemoteConfigContract.unwrapEnvelope(""))

@@ -381,8 +381,14 @@ class HostConfigCacheTest {
         assertEquals("m1\nm2\nm3", mediaUpdates.last())
         assertEquals("m1\nm2\nm3", mediaFile.readText())
 
-        // Simulate XBlocker wipe/reinstall with dropped callback: config_3.json replaced by config_1.json with new instanceId!
-        val envWipe = RemoteConfigContract.wrapEnvelope("inst-2", 1L, 4000L, payloadJson(cloud = "after-wipe", instanceId = "inst-2", revision = 1L))
+        // Simulate XBlocker wipe/reinstall with dropped callback: config_3.json replaced by config_1.json with new instanceId AND new pullSecret!
+        val envWipe = RemoteConfigContract.wrapEnvelope(
+            instanceId = "inst-2",
+            revision = 1L,
+            updatedAt = 4000L,
+            payloadJson = payloadJson(cloud = "after-wipe", instanceId = "inst-2", revision = 1L),
+            pullSecret = "secret-2-after-wipe",
+        )
         remote.files.remove("config_3.json")
         remote.files["config_1.json"] = envWipe
 
@@ -391,6 +397,112 @@ class HostConfigCacheTest {
         assertEquals("after-wipe", appliedConfigs.last().effectiveCloud)
         assertEquals("inst-2", appliedConfigs.last().version!!.instanceId)
         assertEquals(1L, loader.currentConfigRevision())
+        assertEquals("pullSecret must self-heal from config_<rev>.json after wipe/dropped callback", "secret-2-after-wipe", loader.pullSecret())
+        // L2 disk cache must NEVER persist pullSecret!
+        val diskJson = JSONObject(cacheFile.readText())
+        assertFalse("L2 config_cache.json must strip pullSecret", diskJson.has("pullSecret"))
+    }
+
+    @Test fun firstRemoteSyncAfterXLaunchSelfHealsEmptyPullSecretAndStripsFromL2Cache() {
+        val cacheFile = File(tempFolder.root, "config_cache.json")
+        val mediaFile = File(tempFolder.root, "saved_media_ids.txt")
+        val remote = FakeRemoteConfigSource(supported = true)
+        val deferredTasks = mutableListOf<Runnable>()
+
+        // X launches BEFORE XBlocker ever wrote L0 config -> starts on synthetic L3 with empty pullSecret.
+        val loader = RemoteConfigLoader(
+            remoteSource = remote,
+            hostConfig = HostConfigCache(JvmAtomicFileStorage(cacheFile), directExecutor),
+            savedMediaStorage = JvmAtomicFileStorage(mediaFile),
+            builtInKeywordsProvider = { "builtin" },
+            isFpaCompat = false,
+            ioExecutor = Executor { deferredTasks += it },
+            onConfigApplied = {},
+        )
+        assertTrue(loader.initialize().isSyntheticL3)
+        assertEquals("", loader.pullSecret())
+
+        // User opens XBlocker -> publishes config_1.json with pullSecret, but oneway prefs callback is dropped.
+        remote.files["config_1.json"] = RemoteConfigContract.wrapEnvelope(
+            instanceId = "inst-first",
+            revision = 1L,
+            updatedAt = 5000L,
+            payloadJson = payloadJson(cloud = "first-sync", instanceId = "inst-first", revision = 1L),
+            pullSecret = "first-sync-secret",
+        )
+
+        loader.onForegroundResume()
+        while (deferredTasks.isNotEmpty()) deferredTasks.removeAt(0).run()
+        assertEquals("first-sync-secret", loader.pullSecret())
+        assertTrue(cacheFile.isFile)
+        assertFalse(JSONObject(cacheFile.readText()).has("pullSecret"))
+
+        // Explicit HostConfigCache saveEnvelopeSync also strips pullSecret from disk.
+        val cache = HostConfigCache(JvmAtomicFileStorage(cacheFile), directExecutor)
+        assertTrue(
+            cache.saveEnvelopeSync(
+                makeEnvelope("inst-first", 2L, cloud = "rev2").copy(pullSecret = "never-write-me"),
+            ),
+        )
+        assertFalse(JSONObject(cacheFile.readText()).has("pullSecret"))
+        assertEquals("", cache.readEnvelope()!!.pullSecret)
+    }
+
+    @Test fun fpaFirstBootFetchesSnapshotAsynchronouslyWithoutBlockingAttach() {
+        val cacheFile = File(tempFolder.root, "config_cache.json")
+        val mediaFile = File(tempFolder.root, "saved_media_ids.txt")
+        val deferredTasks = mutableListOf<Runnable>()
+        val applied = mutableListOf<ResolvedConfig>()
+        var providerCalls = 0
+
+        val loader = RemoteConfigLoader(
+            remoteSource = FakeRemoteConfigSource(supported = false),
+            hostConfig = HostConfigCache(JvmAtomicFileStorage(cacheFile), directExecutor),
+            savedMediaStorage = JvmAtomicFileStorage(mediaFile),
+            builtInKeywordsProvider = { "builtin-fpa" },
+            isFpaCompat = true,
+            ioExecutor = Executor { deferredTasks += it },
+            onConfigApplied = { applied += it },
+        )
+
+        val initial = loader.initialize(fpaFirstBootProvider = {
+            providerCalls++
+            payloadJson(FilterSettings(enabled = true, customRules = "fpa-remote"), cloud = "fpa-cloud", instanceId = "fpa-1", revision = 1L)
+        })
+
+        // Synchronously returns L3 immediately with ZERO synchronous provider IPC!
+        assertTrue(initial.isSyntheticL3)
+        assertEquals(0, providerCalls)
+        assertEquals(1, deferredTasks.size)
+        assertFalse("L3 must not be written before async provider returns", cacheFile.exists())
+
+        // Background task fetches snapshot, applies it, and persists to L2.
+        deferredTasks.removeAt(0).run()
+        assertEquals(1, providerCalls)
+        assertFalse(applied.last().isSyntheticL3)
+        assertEquals("fpa-cloud", applied.last().effectiveCloud)
+        assertTrue(cacheFile.isFile)
+
+        // Subsequent FPA cold boot with L2 cache present must NOT schedule provider IPC at all!
+        val secondDeferred = mutableListOf<Runnable>()
+        var secondProviderCalls = 0
+        val secondLoader = RemoteConfigLoader(
+            remoteSource = FakeRemoteConfigSource(supported = false),
+            hostConfig = HostConfigCache(JvmAtomicFileStorage(cacheFile), directExecutor),
+            savedMediaStorage = JvmAtomicFileStorage(mediaFile),
+            builtInKeywordsProvider = { "builtin-fpa" },
+            isFpaCompat = true,
+            ioExecutor = Executor { secondDeferred += it },
+            onConfigApplied = {},
+        )
+        val recovered = secondLoader.initialize(fpaFirstBootProvider = {
+            secondProviderCalls++
+            error("Must not wake provider when L2 cache exists")
+        })
+        assertFalse(recovered.isSyntheticL3)
+        assertEquals("fpa-cloud", recovered.effectiveCloud)
+        assertEquals(0, secondProviderCalls)
+        assertTrue(secondDeferred.isEmpty())
     }
 
     @Test fun embeddedModuleReadsKeywordsByPriorityAndSkipsCorruptZips() {

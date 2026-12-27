@@ -206,6 +206,8 @@ internal class HostConfigCache internal constructor(
         updatedAt = envelope.updatedAt.coerceAtLeast(0L),
         payloadJson = envelope.payloadJson,
         source = envelope.source,
+        // Never persist pullSecret into X's L2 disk cache.
+        pullSecret = null,
     )
 
     companion object {

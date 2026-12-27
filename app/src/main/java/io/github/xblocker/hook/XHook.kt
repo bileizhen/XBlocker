@@ -186,7 +186,7 @@ internal object XHook {
         }
 
         fun start() {
-            // 1. Zero-wakeup 3-tier config load (L0 -> L2 -> optional FPA first-boot -> L3).
+            // 1. Zero-wakeup 3-tier config load (L0 -> L2 -> L3; FPA first-boot provider fetch runs asynchronously if L2 is absent).
             val fpaFirstBoot: (() -> String?)? = if (BuildConfig.FPA_COMPAT) {
                 {
                     runCatching {
