@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Cottage
 import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.ui.platform.LocalDensity
@@ -90,6 +91,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Repatching/reinstalling X can replace its UID while this app stays alive.
         io.github.xblocker.data.BridgeVisibility.grant(this)
+        io.github.xblocker.data.PullSyncClient.pullAsync(this)
+        io.github.xblocker.data.CloudSync.syncIfStale(this)
+    }
+
+    override fun onPause() {
+        io.github.xblocker.data.PullSyncClient.cancel()
+        super.onPause()
     }
 
     override fun attachBaseContext(newBase: android.content.Context) {
@@ -225,11 +233,14 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
     fun toggleHideMediaFromGallery(enabled: Boolean) {
         if (!vm.setHideMediaFromGallery(enabled)) launchAllFilesAccess()
     }
-    // The OEM autostart / live-activity switches have no runtime API, so a one-time
-    // post-install guide deep-links to the closest settings page instead.
+    // Only prompt for OEM autostart if the user explicitly selects legacy live reporting;
+    // zero-background modes (ON_OPEN / SILENT) work without autostart or associated launch.
     var showOemGuide by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (OemSettings.applies() && runCatching { Repository(context).needsOemGuide() }.getOrDefault(false)) showOemGuide = true
+    LaunchedEffect(state.ready, state.syncMode) {
+        if (state.ready && OemSettings.shouldPromptAutostart(state.syncMode) &&
+            runCatching { Repository(context).needsOemGuide() }.getOrDefault(false)) {
+            showOemGuide = true
+        }
     }
     fun dismissOemGuide() {
         showOemGuide = false
@@ -307,6 +318,13 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                     navigationIcon = {
                         if (page >= 5) IconButton(onClick = { navigateBack() }) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, resources.getString(R.string.back_settings), tint = MiuixTheme.colorScheme.onSurface)
+                        }
+                    },
+                    actions = {
+                        if ((page == 0 || page == 3 || page == 7) && state.syncMode != io.github.xblocker.data.SyncMode.SILENT) {
+                            IconButton(onClick = vm::pullSyncNow) {
+                                Icon(Icons.Rounded.Refresh, resources.getString(R.string.refresh), tint = MiuixTheme.colorScheme.onSurface)
+                            }
                         }
                     },
                 )
@@ -469,11 +487,24 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                         onToggleFocusNotification = ::toggleFocusNotification,
                         onToggleHideMediaFromGallery = ::toggleHideMediaFromGallery,
                         onOpenMediaMigration = vm::openMigrationDialog,
+                        onOpenLiveActivity = ::openOemLiveActivity,
                         onSendLog = { showLogDialog = true },
                     )
                     7 -> {
                         item {
                             Card {
+                                BasicComponent(
+                                    title = resources.getString(R.string.diagnostics_remote_config_title),
+                                    summary = when {
+                                        state.isIncompatibleApi100 -> resources.getString(R.string.diagnostics_remote_config_api100)
+                                        state.supportsRemoteConfig -> resources.getString(
+                                            R.string.diagnostics_remote_config_ready,
+                                            state.xposedApiVersion,
+                                            state.configRevision.toInt(),
+                                        )
+                                        else -> resources.getString(R.string.diagnostics_remote_config_unavailable)
+                                    },
+                                )
                                 BasicComponent(title = resources.getString(R.string.x_connection), summary = when {
                                     state.diagnostics.optLong("lastSeen") != 0L -> resources.getString(R.string.last_report_pid, date(resources, state.diagnostics.optLong("lastSeen")), state.diagnostics.optInt("pid"))
                                     state.marker.optLong("lastSeen") != 0L -> resources.getString(R.string.no_report_received_activation_marker, date(resources, state.marker.optLong("lastSeen")))
@@ -500,7 +531,11 @@ private fun XBlockerScreen(vm: MainViewModel = viewModel()) {
                             if (io.github.xblocker.BuildConfig.FPA_COMPAT) R.string.fpa_setup else R.string.if_no_report_is_received_enable_the)) }
                         item { Notice(resources.getString(R.string.hma_oss_app_hiding_allow_x_to)) }
                         item { Notice(resources.getString(R.string.if_the_module_is_loaded_but_shows)) }
-                        item { Notice(resources.getString(R.string.if_filtering_works_only_while_xblocker_remains)) }
+                        if (state.supportsRemoteConfig && state.syncMode != io.github.xblocker.data.SyncMode.LIVE_REPORT) {
+                            item { Notice(resources.getString(R.string.diagnostics_zero_bg_notice)) }
+                        } else {
+                            item { Notice(resources.getString(R.string.if_filtering_works_only_while_xblocker_remains)) }
+                        }
                         item { Notice(resources.getString(R.string.after_changing_the_x_version_check_the)) }
                     }
                     5 -> appearanceItems(state, vm)

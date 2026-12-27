@@ -253,6 +253,7 @@ private fun MediaGroupList(
                     MediaDownloadLedger(context).clear(folder)
                 }
             }
+            if (removed > 0) io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(context)
             withContext(Dispatchers.Main) {
                 selected = emptySet()
                 if (failed > 0) Toast.makeText(context, resources.getString(R.string.media_delete_failed, failed), Toast.LENGTH_LONG).show()
@@ -440,6 +441,7 @@ private fun MediaGrid(
             if (folderCount > 0) {
                 MediaDownloadHistory(context).seed(folder, owner?.name, owner?.handle, owner?.avatar, folderCount)
             }
+            if (failed < targets.size) io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(context)
             withContext(Dispatchers.Main) {
                 selected = emptySet()
                 if (failed > 0) Toast.makeText(context, resources.getString(R.string.media_delete_failed, failed), Toast.LENGTH_LONG).show()

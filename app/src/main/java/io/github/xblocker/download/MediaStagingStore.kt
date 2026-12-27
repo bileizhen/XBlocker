@@ -205,6 +205,7 @@ internal object MediaStagingStore {
             val ledger = MediaDownloadLedger(appContext)
             ledger.record(entry.folder, listOf(ledger.key(entry.tweetId, entry.mediaId)))
             MediaDownloadHistory(appContext).finish(entry.batchId, success = true)
+            io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(appContext)
             if (!quiet) {
                 notifySaved(appContext, entry.token, filename, entry.destination, uri, safeMime, summaryCount.coerceAtLeast(1))
             }

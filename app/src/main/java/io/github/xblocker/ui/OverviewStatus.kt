@@ -2,8 +2,6 @@
 // XBlocker: real hook/enabled state and filtering statistics, accessible sizing.
 package io.github.xblocker.ui
 
-import io.github.xblocker.R
-
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircleOutline
@@ -15,68 +13,288 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.xblocker.R
+import io.github.xblocker.data.SyncMode
+import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import java.text.DateFormat
+import java.util.Date
+
+internal enum class OverviewStatusTone {
+    Ready,
+    Neutral,
+    Warning,
+}
+
+internal enum class OverviewStatusKind {
+    IncompatibleApi100,
+    Paused,
+    Active,
+    ZeroBackgroundReady,
+    BridgeBlocked,
+    BridgeBlockedStale,
+    ModuleLoaded,
+    WaitingForX,
+}
+
+internal enum class OverviewSubtitleKind {
+    IncompatibleApi100,
+    SilentMode,
+    LastSynced,
+    SyncOnOpen,
+    HostVersion,
+    BridgeFailed,
+    MarkerWithoutReport,
+    EnableInstructions,
+}
+
+internal data class OverviewStatusModel(
+    val kind: OverviewStatusKind,
+    val tone: OverviewStatusTone,
+    val subtitle: OverviewSubtitleKind,
+    val lastSyncedAt: Long = 0L,
+    val hostVersion: String = "",
+    val showScopeHint: Boolean = false,
+)
+
+internal fun resolveOverviewStatus(
+    enabled: Boolean,
+    syncMode: SyncMode,
+    isIncompatibleApi100: Boolean,
+    supportsRemoteConfig: Boolean,
+    grantedScopes: Collection<String>,
+    diagnostics: JSONObject,
+    marker: JSONObject,
+    lastPullSyncTime: Long = 0L,
+    nowMs: Long = System.currentTimeMillis(),
+): OverviewStatusModel {
+    // Official LSPosed 1.9.x (API 100) still sends SendBinder even though ModernXHook fails
+    // with NoSuchMethodException — always surface an explicit warning and never false green.
+    if (isIncompatibleApi100) {
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.IncompatibleApi100,
+            tone = OverviewStatusTone.Warning,
+            subtitle = OverviewSubtitleKind.IncompatibleApi100,
+        )
+    }
+
+    val hooked = diagnostics.optInt("hooks") > 0
+    val hostVersion = diagnostics.optString("version")
+    val diagLastSeen = diagnostics.optLong("lastSeen")
+    val latestSyncAt = maxOf(diagLastSeen, lastPullSyncTime)
+    val xInScope = "com.twitter.android" in grantedScopes
+    val remoteReady = supportsRemoteConfig && xInScope
+
+    val markerLastSeen = marker.optLong("lastSeen")
+    val markerFresh = markerLastSeen > 0L && nowMs - markerLastSeen < 600_000L
+    val bridgeFailed = marker.optString("phase") == "bridge-failed" && markerLastSeen > diagLastSeen
+    val liveReport = syncMode == SyncMode.LIVE_REPORT
+    // Never show scary "Reporting blocked" in zero-background modes (ON_OPEN / SILENT).
+    val bridgeBlocked = liveReport && markerFresh && bridgeFailed
+    val bridgeBlockedStale = liveReport && !markerFresh && bridgeFailed
+    val liveActive = !bridgeBlocked && hooked && diagLastSeen > 0L && nowMs - diagLastSeen < 20_000L
+
+    if (!enabled) {
+        val pausedSubtitle = when {
+            bridgeBlocked || bridgeBlockedStale -> OverviewSubtitleKind.BridgeFailed
+            remoteReady && syncMode == SyncMode.SILENT -> OverviewSubtitleKind.SilentMode
+            remoteReady && latestSyncAt > 0L -> OverviewSubtitleKind.LastSynced
+            remoteReady -> OverviewSubtitleKind.SyncOnOpen
+            hooked -> OverviewSubtitleKind.HostVersion
+            liveReport && markerFresh -> OverviewSubtitleKind.MarkerWithoutReport
+            else -> OverviewSubtitleKind.EnableInstructions
+        }
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.Paused,
+            tone = OverviewStatusTone.Neutral,
+            subtitle = pausedSubtitle,
+            lastSyncedAt = latestSyncAt,
+            hostVersion = hostVersion,
+            showScopeHint = pausedSubtitle == OverviewSubtitleKind.EnableInstructions,
+        )
+    }
+
+    if (bridgeBlocked) {
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.BridgeBlocked,
+            tone = OverviewStatusTone.Warning,
+            subtitle = OverviewSubtitleKind.BridgeFailed,
+        )
+    }
+
+    if (liveReport && liveActive) {
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.Active,
+            tone = OverviewStatusTone.Ready,
+            subtitle = OverviewSubtitleKind.HostVersion,
+            lastSyncedAt = latestSyncAt,
+            hostVersion = hostVersion,
+        )
+    }
+
+    if (remoteReady) {
+        if (bridgeBlockedStale) {
+            return OverviewStatusModel(
+                kind = OverviewStatusKind.BridgeBlockedStale,
+                tone = OverviewStatusTone.Warning,
+                subtitle = OverviewSubtitleKind.BridgeFailed,
+            )
+        }
+        val subtitle = when {
+            syncMode == SyncMode.SILENT -> OverviewSubtitleKind.SilentMode
+            latestSyncAt > 0L -> OverviewSubtitleKind.LastSynced
+            else -> OverviewSubtitleKind.SyncOnOpen
+        }
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.ZeroBackgroundReady,
+            tone = OverviewStatusTone.Ready,
+            subtitle = subtitle,
+            lastSyncedAt = latestSyncAt,
+            hostVersion = hostVersion,
+        )
+    }
+
+    if (liveActive) {
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.Active,
+            tone = OverviewStatusTone.Ready,
+            subtitle = OverviewSubtitleKind.HostVersion,
+            lastSyncedAt = latestSyncAt,
+            hostVersion = hostVersion,
+        )
+    }
+
+    if (bridgeBlockedStale) {
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.BridgeBlockedStale,
+            tone = OverviewStatusTone.Warning,
+            subtitle = OverviewSubtitleKind.BridgeFailed,
+        )
+    }
+
+    if (hooked) {
+        val subtitle = when {
+            syncMode == SyncMode.SILENT -> OverviewSubtitleKind.SilentMode
+            !liveReport && latestSyncAt > 0L -> OverviewSubtitleKind.LastSynced
+            else -> OverviewSubtitleKind.HostVersion
+        }
+        return OverviewStatusModel(
+            kind = OverviewStatusKind.ModuleLoaded,
+            tone = OverviewStatusTone.Neutral,
+            subtitle = subtitle,
+            lastSyncedAt = latestSyncAt,
+            hostVersion = hostVersion,
+        )
+    }
+
+    val waitingSubtitle = if (liveReport && markerFresh) {
+        OverviewSubtitleKind.MarkerWithoutReport
+    } else {
+        OverviewSubtitleKind.EnableInstructions
+    }
+    return OverviewStatusModel(
+        kind = OverviewStatusKind.WaitingForX,
+        tone = OverviewStatusTone.Neutral,
+        subtitle = waitingSubtitle,
+        showScopeHint = waitingSubtitle == OverviewSubtitleKind.EnableInstructions,
+    )
+}
 
 @Composable
 internal fun OverviewStatus(state: UiState, onHistory: () -> Unit, onRules: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
     val resources = androidx.compose.ui.platform.LocalResources.current
     val colors = MiuixTheme.colorScheme
-    val hooked = state.diagnostics.optInt("hooks") > 0
-    // A recent marker means the hook runs in X but the report bridge is down; without any
-    // marker at all the module was most likely never loaded by the framework.
-    val markerFresh = System.currentTimeMillis() - state.marker.optLong("lastSeen") < 600_000
-    // No successful report may have arrived after the marker, or the marker describes a
-    // failure the bridge already recovered from.
-    val bridgeFailed = state.marker.optString("phase") == "bridge-failed" &&
-        state.marker.optLong("lastSeen") > state.diagnostics.optLong("lastSeen")
-    val bridgeBlocked = markerFresh && bridgeFailed
-    // OEMs kill X soon after it leaves the foreground, so a stale bridge-failed marker is
-    // still the newest fact we have; "enable the module" would point users at the wrong fix.
-    val bridgeBlockedStale = !markerFresh && bridgeFailed
-    val active = !bridgeBlocked && hooked && state.settings.enabled &&
-        System.currentTimeMillis() - state.diagnostics.optLong("lastSeen") < 20_000
+    val status = resolveOverviewStatus(
+        enabled = state.settings.enabled,
+        syncMode = state.syncMode,
+        isIncompatibleApi100 = state.isIncompatibleApi100,
+        supportsRemoteConfig = state.supportsRemoteConfig,
+        grantedScopes = state.grantedScopes,
+        diagnostics = state.diagnostics,
+        marker = state.marker,
+        lastPullSyncTime = state.lastPullSyncTime,
+    )
     val monet = state.colorMode >= 3
     val dark = LocalDarkTheme.current
+    val cardColor = when (status.tone) {
+        OverviewStatusTone.Ready -> when {
+            monet -> colors.secondaryContainer
+            dark -> Color(0xFF1A3825)
+            else -> Color(0xFFDFFAE4)
+        }
+        OverviewStatusTone.Warning -> if (dark) Color(0xFF3E1D1D) else Color(0xFFFFE5E5)
+        OverviewStatusTone.Neutral -> colors.surfaceContainer
+    }
+    val iconTint = when (status.tone) {
+        OverviewStatusTone.Ready -> if (monet) colors.primary.copy(alpha = 0.8f) else Color(0xFF36D167)
+        OverviewStatusTone.Warning -> Color(0xFFE53935).copy(alpha = 0.72f)
+        OverviewStatusTone.Neutral -> colors.onSurfaceVariantActions.copy(alpha = 0.22f)
+    }
+    val titleText = when (status.kind) {
+        OverviewStatusKind.IncompatibleApi100 -> resources.getString(R.string.overview_api100_incompatible_title)
+        OverviewStatusKind.Paused -> resources.getString(R.string.filtering_paused)
+        OverviewStatusKind.BridgeBlocked -> resources.getString(R.string.reporting_blocked)
+        OverviewStatusKind.Active -> resources.getString(R.string.filtering_active)
+        OverviewStatusKind.ZeroBackgroundReady -> resources.getString(R.string.overview_ready_zero_bg)
+        OverviewStatusKind.BridgeBlockedStale -> resources.getString(R.string.reporting_blocked_last_session)
+        OverviewStatusKind.ModuleLoaded -> resources.getString(R.string.module_loaded)
+        OverviewStatusKind.WaitingForX -> resources.getString(R.string.waiting_for_x)
+    }
+    val subtitleText = when (status.subtitle) {
+        OverviewSubtitleKind.IncompatibleApi100 -> resources.getString(R.string.overview_api100_incompatible_summary)
+        OverviewSubtitleKind.SilentMode -> resources.getString(R.string.overview_silent_subtitle)
+        OverviewSubtitleKind.SyncOnOpen -> resources.getString(R.string.overview_sync_on_open_subtitle)
+        OverviewSubtitleKind.LastSynced -> {
+            val formatted = DateFormat.getDateTimeInstance(
+                DateFormat.SHORT,
+                DateFormat.SHORT,
+                resources.configuration.locales[0],
+            ).format(Date(status.lastSyncedAt))
+            if (status.hostVersion.isNotBlank()) {
+                resources.getString(R.string.overview_host_last_synced_subtitle, status.hostVersion, formatted)
+            } else {
+                resources.getString(R.string.overview_last_synced_subtitle, formatted)
+            }
+        }
+        OverviewSubtitleKind.HostVersion -> "X ${status.hostVersion}".trim()
+        OverviewSubtitleKind.BridgeFailed -> resources.getString(R.string.check_hma_oss_hiding_rules_nsee_settings)
+        OverviewSubtitleKind.MarkerWithoutReport -> resources.getString(R.string.module_is_running_in_x_but_reporting)
+        OverviewSubtitleKind.EnableInstructions -> resources.getString(R.string.instructions_1_enable_the_module_and_select_x)
+    }
+
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(
             modifier = Modifier.weight(1f).fillMaxHeight(),
-            colors = CardDefaults.defaultColors(color = when {
-                !active -> colors.surfaceContainer
-                monet -> colors.secondaryContainer
-                dark -> Color(0xFF1A3825)
-                else -> Color(0xFFDFFAE4)
-            }),
+            colors = CardDefaults.defaultColors(color = cardColor),
         ) {
             Box(Modifier.fillMaxSize().heightIn(min = 174.dp)) {
                 Box(Modifier.matchParentSize().offset(38.dp, 45.dp), contentAlignment = Alignment.BottomEnd) {
                     Icon(
-                        if (active) Icons.Rounded.CheckCircleOutline else Icons.Rounded.ErrorOutline,
+                        if (status.tone == OverviewStatusTone.Ready) Icons.Rounded.CheckCircleOutline else Icons.Rounded.ErrorOutline,
                         contentDescription = null, modifier = Modifier.size(170.dp),
-                        tint = when {
-                            !active -> colors.onSurfaceVariantActions.copy(alpha = 0.22f)
-                            monet -> colors.primary.copy(alpha = 0.8f)
-                            else -> Color(0xFF36D167)
-                        },
+                        tint = iconTint,
                     )
                 }
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text(
-                        when { !state.settings.enabled -> resources.getString(R.string.filtering_paused); bridgeBlocked -> resources.getString(R.string.reporting_blocked); active -> resources.getString(R.string.filtering_active); bridgeBlockedStale -> resources.getString(R.string.reporting_blocked_last_session); hooked -> resources.getString(R.string.module_loaded); else -> resources.getString(R.string.waiting_for_x) },
+                        titleText,
                         fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        if (bridgeFailed) resources.getString(R.string.check_hma_oss_hiding_rules_nsee_settings)
-                        else if (hooked) "X ${state.diagnostics.optString("version")}"
-                        else if (markerFresh) resources.getString(R.string.module_is_running_in_x_but_reporting)
-                        else resources.getString(R.string.instructions_1_enable_the_module_and_select_x),
+                        subtitleText,
                         fontSize = 14.sp, fontWeight = FontWeight.Medium,
                         color = colors.onSurface,
                     )
-                    if (!hooked && !markerFresh && !bridgeFailed) Text(resources.getString(R.string.scope_changes_apply_only_to_newly_started), fontSize = 12.sp, color = colors.onSurfaceVariantSummary)
+                    if (status.showScopeHint) {
+                        Text(
+                            resources.getString(R.string.scope_changes_apply_only_to_newly_started),
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariantSummary,
+                        )
+                    }
                 }
             }
         }

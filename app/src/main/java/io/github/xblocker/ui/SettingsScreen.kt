@@ -34,6 +34,7 @@ internal fun LazyListScope.settingsItems(
     onToggleFocusNotification: (Boolean) -> Unit,
     onToggleHideMediaFromGallery: (Boolean) -> Unit,
     onOpenMediaMigration: () -> Unit,
+    onOpenLiveActivity: () -> Unit,
 ) {
     if (io.github.xblocker.BuildConfig.FPA_COMPAT) item {
         Card {
@@ -177,6 +178,29 @@ internal fun LazyListScope.settingsItems(
     }
     item {
         Card {
+            OverlaySpinnerPreference(
+                title = resources.getString(R.string.sync_mode_title),
+                summary = resources.getString(R.string.sync_mode_summary),
+                startAction = { SettingsIcon(Icons.Rounded.Refresh) },
+                items = listOf(
+                    DropdownItem(
+                        resources.getString(R.string.sync_mode_on_open),
+                        summary = resources.getString(R.string.sync_mode_on_open_summary),
+                    ),
+                    DropdownItem(
+                        resources.getString(R.string.sync_mode_silent),
+                        summary = resources.getString(R.string.sync_mode_silent_summary),
+                    ),
+                    DropdownItem(
+                        resources.getString(R.string.sync_mode_live_report),
+                        summary = resources.getString(R.string.sync_mode_live_report_summary),
+                    ),
+                ),
+                selectedIndex = state.syncMode.ordinal,
+                onSelectedIndexChange = { index ->
+                    io.github.xblocker.data.SyncMode.entries.getOrNull(index)?.let(vm::setSyncMode)
+                },
+            )
             SwitchPreference(
                 title = resources.getString(R.string.native_super_island_fluid_cloud),
                 summary = resources.getString(R.string.uses_the_native_live_notification_api_no),
@@ -189,6 +213,14 @@ internal fun LazyListScope.settingsItems(
                 startAction = { SettingsIcon(Icons.Rounded.Notifications) },
                 checked = state.focusNotification, onCheckedChange = onToggleFocusNotification,
             )
+            if (io.github.xblocker.data.OemSettings.applies() && (state.fluidCloud || state.focusNotification)) {
+                ArrowPreference(
+                    title = resources.getString(R.string.oem_live_activity_settings_title),
+                    summary = resources.getString(R.string.oem_live_activity_settings_summary),
+                    startAction = { SettingsIcon(Icons.Rounded.NotificationsActive) },
+                    onClick = onOpenLiveActivity,
+                )
+            }
             if (!io.github.xblocker.BuildConfig.FPA_COMPAT) ArrowPreference(
                 title = resources.getString(R.string.request_all_scopes),
                 summary = resources.getString(R.string.request_x_and_system_scopes_through_lsposed),

@@ -10,9 +10,12 @@ import io.github.xblocker.core.RuleEngine
 import io.github.xblocker.core.RuleParser
 import io.github.xblocker.data.CloudSync
 import io.github.xblocker.data.AppUpdates
+import io.github.xblocker.data.PullSyncClient
+import io.github.xblocker.data.RemoteConfigSync
 import io.github.xblocker.data.Repository
 import io.github.xblocker.data.LauncherIcon
 import io.github.xblocker.data.InstallResult
+import io.github.xblocker.data.SyncMode
 import io.github.xblocker.data.UpdateDownloadState
 import io.github.xblocker.data.UpdateSource
 import io.github.xblocker.data.XposedServiceClient
@@ -58,6 +61,14 @@ data class UiState(
     val showMigrationDialog: Boolean = false,
     val mediaRefreshToken: Int = 0,
     val message: String = "",
+    val syncMode: SyncMode = SyncMode.ON_OPEN,
+    val xposedApiVersion: Int = 0,
+    val frameworkProperties: Long = 0L,
+    val supportsRemoteConfig: Boolean = false,
+    val isIncompatibleApi100: Boolean = false,
+    val grantedScopes: List<String> = emptyList(),
+    val configRevision: Long = 0L,
+    val lastPullSyncTime: Long = 0L,
 )
 
 /** Fluid cloud is on but system-side scopes are missing; serviceConnected selects the CTA. */
@@ -81,19 +92,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var storageChecked = false
     @Volatile private var pendingStorageAction: String? = null
     @Volatile private var migrationRunning = false
+    private val serviceConnectedListener: () -> Unit = {
+        viewModelScope.launch {
+            refresh()
+            runCatching { evaluateScopePrompt() }
+        }
+    }
+    private val pullSyncListener: () -> Unit = {
+        viewModelScope.launch { refresh() }
+    }
     init {
         viewModelScope.launch { while (true) {
             refresh()
             delay(if (mutable.value.activation?.running == true) 750L else 5000L)
         } }
         if (repo.autoUpdate()) checkForUpdates(automatic = true)
-        // The LSPosed binder may land after the first check; re-evaluate once it does.
-        XposedServiceClient.onConnected { evaluateScopePrompt() }
+        // Re-evaluate status and scopes immediately when LSPosed binds or a reverse pull arrives.
+        XposedServiceClient.addOnConnectedListener(serviceConnectedListener)
+        PullSyncClient.addOnSyncListener(pullSyncListener)
+    }
+
+    override fun onCleared() {
+        XposedServiceClient.removeOnConnectedListener(serviceConnectedListener)
+        PullSyncClient.removeOnSyncListener(pullSyncListener)
+        super.onCleared()
     }
 
     /** Prompts once per app version when the fluid cloud route is on but scopes are missing. */
     private fun evaluateScopePrompt() {
         if (io.github.xblocker.BuildConfig.FPA_COMPAT) return
+        if (XposedServiceClient.isIncompatibleApi100()) return
         if (scopeChecked) return
         val version = io.github.xblocker.BuildConfig.VERSION_CODE
         if (repo.scopePromptVersion() >= version) return
@@ -126,6 +154,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** OShin-style manual entry: request the complete scope list in one LSPosed confirmation. */
     fun requestAllScopes() {
         if (io.github.xblocker.BuildConfig.FPA_COMPAT) return
+        if (XposedServiceClient.isIncompatibleApi100()) {
+            message(context.getString(R.string.lsposed_api100_incompatible_toast))
+            return
+        }
         if (!XposedServiceClient.connected()) {
             message(context.getString(R.string.lsposed_service_is_unavailable_select_scopes_manually))
             return
@@ -156,6 +188,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setProfileDownloadIncludeReposts(enabled: Boolean) {
         repo.setProfileDownloadIncludeReposts(enabled)
         mutable.value = mutable.value.copy(profileDownloadIncludeReposts = enabled)
+    }
+
+    fun setSyncMode(mode: SyncMode) {
+        if (mode == mutable.value.syncMode) return
+        repo.setSyncMode(mode)
+        mutable.value = mutable.value.copy(syncMode = mode, configRevision = repo.configRevision())
+        if (mode != SyncMode.SILENT) {
+            PullSyncClient.pullAsync(getApplication())
+        }
+    }
+
+    fun pullSyncNow() {
+        val app = getApplication<Application>()
+        if (mutable.value.syncMode == SyncMode.SILENT) {
+            viewModelScope.launch { refresh() }
+            return
+        }
+        PullSyncClient.pullAsync(app) {
+            viewModelScope.launch { refresh() }
+        }
     }
 
     /** Toggles DCIM/X/.nomedia hiding. Returns false when All Files Access must be granted first. */
@@ -227,6 +279,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             val remaining = withContext(Dispatchers.IO) { MediaStorage.inspectLegacy(app) }
             if (result.failed == 0) repo.setMediaMigrationPromptHandled(MEDIA_MIGRATION_VERSION)
+            RemoteConfigSync.syncSavedMediaIdsAsync(app)
             mutable.value = mutable.value.copy(
                 hasAllFilesAccess = MediaStorage.hasAllFilesAccess(app),
                 legacyMedia = remaining,
@@ -270,6 +323,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            RemoteConfigSync.syncSavedMediaIdsAsync(app)
         }
     }
 
@@ -390,6 +444,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 hideMediaFromGallery = repo.hideMediaFromGallery(),
                 profileDownloadIncludeReposts = repo.profileDownloadIncludeReposts(),
                 hasAllFilesAccess = MediaStorage.hasAllFilesAccess(getApplication()),
+                syncMode = repo.syncMode(),
+                xposedApiVersion = XposedServiceClient.apiVersion(),
+                frameworkProperties = XposedServiceClient.frameworkProperties(),
+                supportsRemoteConfig = XposedServiceClient.supportsRemoteConfig(),
+                isIncompatibleApi100 = XposedServiceClient.isIncompatibleApi100(),
+                grantedScopes = if (XposedServiceClient.connected() && !XposedServiceClient.isIncompatibleApi100()) {
+                    XposedServiceClient.scope().orEmpty()
+                } else {
+                    emptyList()
+                },
+                configRevision = repo.configRevision(),
+                lastPullSyncTime = repo.lastPullSyncTime(),
                 history = (history.length() - 1 downTo 0).map { history.getJSONObject(it) })
         }
         mutable.value = next.copy(syncing = mutable.value.syncing, message = mutable.value.message,

@@ -8,10 +8,12 @@ import android.os.Build
 import android.provider.Settings
 
 /**
- * OEM permission pages Android has no standard API for: autostart keeps the periodic cloud
- * sync alive, and the per-app live-activity switch (ColorOS 流体云 / MIUI focus notifications)
- * gates the blocking capsule. Launch attempts go in order — startActivity itself is the
- * only reliable test for exported/permission quirks — and always end at a standard page.
+ * Optional OEM permission deep-links Android has no standard API for:
+ * - Zero-background modes (`SyncMode.ON_OPEN` / `SyncMode.SILENT`) do NOT require OEM autostart
+ *   or associated launch to filter X. Autostart guidance is only relevant if the user explicitly
+ *   selects legacy `SyncMode.LIVE_REPORT`.
+ * - The per-app live-activity switch (ColorOS 流体云 / MIUI focus notifications) remains optional
+ *   for users who enable the blocking capsule.
  */
 object OemSettings {
     /** ColorOS 13+ hosts autostart inside the battery app; older builds use safecenter. */
@@ -28,6 +30,10 @@ object OemSettings {
     fun applies(): Boolean = Build.MANUFACTURER.lowercase() in setOf(
         "oneplus", "oplus", "oppo", "realme", "xiaomi", "redmi", "huawei", "honor", "vivo", "iqoo", "meizu",
     )
+
+    /** Zero-background modes never nag users for OEM autostart / associated launch. */
+    fun shouldPromptAutostart(syncMode: SyncMode): Boolean =
+        applies() && syncMode == SyncMode.LIVE_REPORT
 
     fun openAutostart(context: Context): Boolean = open(context, autostartCandidates + appDetails(context))
 

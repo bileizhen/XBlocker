@@ -17,6 +17,16 @@ import java.util.zip.ZipOutputStream
 /** XBlocker adaptation of SukiSU's getBugreportFile: no root or storage permission required. */
 object DiagnosticReport {
     fun create(context: Context, state: UiState): File {
+        // Trigger a short reverse-pull so fresh telemetry from a warm X process is included.
+        val pulled = runCatching { PullSyncClient.pullBlocking(context, timeoutMs = 800L) }.getOrDefault(false)
+        val repo = runCatching { Repository(context.applicationContext) }.getOrNull()
+        val effectiveDiagnostics = if (pulled && repo != null) repo.diagnostics() else state.diagnostics
+        val effectiveBlocked = if (pulled && repo != null) repo.blocked() else state.blocked
+        val effectiveSyncMode = repo?.syncMode() ?: state.syncMode
+        val effectiveConfigRevision = repo?.configRevision() ?: 0L
+        val effectiveRemoteSyncLastOk = maxOf(repo?.remoteSyncLastOk() ?: 0L, RemoteConfigSync.lastSyncOkAt())
+        val effectiveLastPullSyncTime = repo?.lastPullSyncTime() ?: state.lastPullSyncTime
+
         val directory = File(context.cacheDir, "bugreports").apply { mkdirs() }
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH_mm_ss"))
         val report = File(directory, "XBlocker_bugreport_${stamp}_${UUID.randomUUID().toString().take(8)}.zip")
@@ -36,9 +46,16 @@ object DiagnosticReport {
             // app's package queries (list-hiding modules); not the same as "X not installed".
             put("xQueryIntercepted", xPackage == null && state.marker.optString("version").isNotBlank())
             put("configurationReady", state.ready)
+            put("xposedApiVersion", XposedServiceClient.apiVersion())
+            put("frameworkProperties", XposedServiceClient.frameworkProperties())
+            put("supportsRemoteConfig", XposedServiceClient.supportsRemoteConfig())
+            put("syncMode", effectiveSyncMode.wireValue)
+            put("configRevision", effectiveConfigRevision)
+            put("remoteSyncLastOk", effectiveRemoteSyncLastOk)
+            put("lastPullSyncTime", effectiveLastPullSyncTime)
             put("ruleCount", state.engine.count)
             put("rejectedRuleCount", state.engine.rejected.size)
-            put("blocked", state.blocked)
+            put("blocked", effectiveBlocked)
             put("lastSync", state.lastSync)
             put("syncError", state.syncError.take(2000))
             put("enabled", state.settings.enabled)
@@ -58,10 +75,10 @@ object DiagnosticReport {
             put("predictiveBack", state.appearance.predictiveBack)
             put("scale", state.appearance.scale)
         }
-        // Keep diagnostics explicit: never export stored rules, whitelist or tweet history.
+        // Keep diagnostics explicit: never export stored rules, whitelist, secrets or tweet history.
         val diagnostics = JSONObject().apply {
             for (key in listOf("lastSeen", "pid", "adapter", "responses", "seen", "filtered", "reposts", "error")) {
-                if (state.diagnostics.has(key)) put(key, state.diagnostics.get(key))
+                if (effectiveDiagnostics.has(key)) put(key, effectiveDiagnostics.get(key))
             }
         }
         // Activation marker arrives via broadcast from the X process even when the provider

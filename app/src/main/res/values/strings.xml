@@ -388,4 +388,27 @@
     <string name="media_migration_none">No legacy media found in Download/X/</string>
     <string name="profile_download_include_reposts">Include reposts &amp; quotes in profile downloads</string>
     <string name="profile_download_include_reposts_summary">Off by default: saves only the profile owner\'s own posts across Media and Posts tabs. When enabled, also saves media from reposted and quoted posts into this profile\'s folder.</string>
+    <string name="overview_api100_incompatible_title">"Incompatible LSPosed version"</string>
+    <string name="overview_api100_incompatible_summary">"LSPosed API 100 cannot load this API 101/102 module. Update to JingMatrix Vector 2.1+ or use the FPA build."</string>
+    <string name="overview_ready_zero_bg">"Ready (zero-background)"</string>
+    <string name="overview_silent_subtitle">"Silent mode · Block history disabled"</string>
+    <string name="overview_sync_on_open_subtitle">"Syncs automatically after opening X"</string>
+    <string name="overview_last_synced_subtitle">"Last synced: %1$s"</string>
+    <string name="overview_host_last_synced_subtitle">"X %1$s · Synced %2$s"</string>
+    <string name="sync_mode_title">"Sync mode"</string>
+    <string name="sync_mode_summary">"Choose how X reports filtering statistics and block history"</string>
+    <string name="sync_mode_on_open">"Sync on open (recommended, zero background)"</string>
+    <string name="sync_mode_on_open_summary">"Zero background wakeups while browsing X; syncs history when you open XBlocker"</string>
+    <string name="sync_mode_silent">"Silent (no block history)"</string>
+    <string name="sync_mode_silent_summary">"Never transfers block history or stats back; minimal overhead and maximum privacy"</string>
+    <string name="sync_mode_live_report">"Live reporting (legacy, needs associated launch)"</string>
+    <string name="sync_mode_live_report_summary">"Reports periodically while browsing X; requires associated launch or background permission"</string>
+    <string name="oem_live_activity_settings_title">"Live activity notification settings"</string>
+    <string name="oem_live_activity_settings_summary">"Optional: open system notification settings to enable Fluid Cloud or focus notifications"</string>
+    <string name="diagnostics_remote_config_title">"Zero-background remote config"</string>
+    <string name="diagnostics_remote_config_ready">"Active (API %1$d · rev %2$d)"</string>
+    <string name="diagnostics_remote_config_api100">"Incompatible LSPosed API 100"</string>
+    <string name="diagnostics_remote_config_unavailable">"Unavailable (using local host cache)"</string>
+    <string name="diagnostics_zero_bg_notice">"Zero-background mode is active: X reads rules directly from LSPosed without waking XBlocker, and syncs history when you open XBlocker."</string>
+    <string name="lsposed_api100_incompatible_toast">"LSPosed API 100 is incompatible with this module. Please upgrade to Vector 2.1+ or use the FPA build."</string>
 </resources>

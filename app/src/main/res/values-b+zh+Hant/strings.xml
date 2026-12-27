@@ -388,4 +388,27 @@
     <string name="media_migration_none">舊目錄 Download/X/ 中沒有需要遷移的檔案</string>
     <string name="profile_download_include_reposts">主頁下載包含轉貼與引用貼文</string>
     <string name="profile_download_include_reposts_summary">預設關閉，僅儲存原貼主自行發布的媒體（涵蓋「媒體」與「貼文」分頁）。開啟後也會將「貼文」分頁中轉貼與引用貼文的媒體儲存至目前主頁資料夾。</string>
+    <string name="overview_api100_incompatible_title">"LSPosed 版本不相容"</string>
+    <string name="overview_api100_incompatible_summary">"目前 LSPosed 僅支援 API 100，無法載入此 API 101/102 模組。請升級至 JingMatrix Vector 2.1+ 或改用 FPA 版本。"</string>
+    <string name="overview_ready_zero_bg">"已就緒（無背景模式）"</string>
+    <string name="overview_silent_subtitle">"純靜默模式 · 不記錄攔截歷史"</string>
+    <string name="overview_sync_on_open_subtitle">"開啟 X 後自動同步"</string>
+    <string name="overview_last_synced_subtitle">"上次同步：%1$s"</string>
+    <string name="overview_host_last_synced_subtitle">"X %1$s · 上次同步 %2$s"</string>
+    <string name="sync_mode_title">"同步模式"</string>
+    <string name="sync_mode_summary">"控制 X 如何回傳攔截統計與歷史記錄"</string>
+    <string name="sync_mode_on_open">"僅開啟時同步（推薦，零背景）"</string>
+    <string name="sync_mode_on_open_summary">"瀏覽 X 時零背景喚醒，開啟 XBlocker 時同步攔截歷史"</string>
+    <string name="sync_mode_silent">"純靜默（不記錄攔截歷史）"</string>
+    <string name="sync_mode_silent_summary">"不回傳攔截統計與歷史記錄，極致省電與隱私"</string>
+    <string name="sync_mode_live_report">"即時回報（相容舊模式，需關聯啟動）"</string>
+    <string name="sync_mode_live_report_summary">"瀏覽 X 時定時回報資料，需允許關聯啟動或保留背景"</string>
+    <string name="oem_live_activity_settings_title">"即時動態通知權限設定"</string>
+    <string name="oem_live_activity_settings_summary">"可選：前往系統通知設定開啟流體雲或焦點通知開關"</string>
+    <string name="diagnostics_remote_config_title">"無背景遠端設定"</string>
+    <string name="diagnostics_remote_config_ready">"已啟用（API %1$d · 版本 %2$d）"</string>
+    <string name="diagnostics_remote_config_api100">"不相容的 LSPosed API 100"</string>
+    <string name="diagnostics_remote_config_unavailable">"不可用（退回至宿主本地快取）"</string>
+    <string name="diagnostics_zero_bg_notice">"目前已啟用無背景模式：X 直接從 LSPosed 讀取規則，無需關聯啟動或保留背景；攔截歷史會在開啟 XBlocker 時自動同步。"</string>
+    <string name="lsposed_api100_incompatible_toast">"目前 LSPosed（API 100）不相容此模組，請升級至 Vector 2.1+ 或改用 FPA 版本。"</string>
 </resources>

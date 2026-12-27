@@ -11,16 +11,24 @@ import androidx.work.WorkerParameters
 import io.github.xblocker.core.RuleParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object CloudSync {
     const val SOURCE = "https://github.com/amahteru/x-comment-blocker"
+    const val STALE_MS = 6L * 60L * 60L * 1000L
     private const val API = "https://api.github.com/repos/amahteru/x-comment-blocker/contents/keywords.txt"
     private const val RAW = "https://raw.githubusercontent.com/amahteru/x-comment-blocker/main/keywords.txt"
     private val lock = Any()
+    private val staleRefreshRunning = AtomicBoolean(false)
+    private val staleExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "xblocker-cloud-sync").apply { isDaemon = true }
+    }
+
     fun sync(repo: Repository): kotlin.Result<Unit> = synchronized(lock) {
         runCatching {
             if (!repo.settings().cloudEnabled) return@runCatching
@@ -57,6 +65,30 @@ object CloudSync {
             throw lastError ?: IllegalStateException("无法获取词库")
         }.onFailure { repo.syncFailed("同步失败，保留本地词库：${it.message}") }
     }
+
+    /**
+     * Opportunistic foreground refresh when XBlocker opens and the last cloud sync is older
+     * than 6 hours (covers devices where OEM background restrictions defer WorkManager).
+     */
+    fun syncIfStale(context: Context, onSynced: (() -> Unit)? = null) {
+        val appContext = context.applicationContext
+        val repo = runCatching { Repository(appContext) }.getOrNull() ?: return
+        if (!repo.settings().cloudEnabled) return
+        val age = System.currentTimeMillis() - repo.lastSync()
+        if (repo.lastSync() > 0L && age <= STALE_MS) return
+        if (!staleRefreshRunning.compareAndSet(false, true)) return
+        staleExecutor.execute {
+            try {
+                if (sync(repo).isSuccess) {
+                    RemoteConfigSync.syncConfigAsync(appContext)
+                    runCatching { onSynced?.invoke() }
+                }
+            } finally {
+                staleRefreshRunning.set(false)
+            }
+        }
+    }
+
     fun schedule(context: Context) {
         val request = PeriodicWorkRequestBuilder<CloudWorker>(6, TimeUnit.HOURS)
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
@@ -68,6 +100,11 @@ class CloudWorker(context: Context, params: WorkerParameters) : CoroutineWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val repo = Repository(applicationContext)
         if (!repo.settings().cloudEnabled) return@withContext Result.success()
-        if (CloudSync.sync(repo).isSuccess) Result.success() else Result.retry()
+        if (CloudSync.sync(repo).isSuccess) {
+            runCatching { RemoteConfigSync.syncConfigAsync(applicationContext).get(5, TimeUnit.SECONDS) }
+            Result.success()
+        } else {
+            Result.retry()
+        }
     }
 }

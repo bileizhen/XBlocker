@@ -89,6 +89,7 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
                     if (cursor.moveToFirst() && cursor.getInt(0) == 0) {
                         prefs.edit().remove(id.toString()).commit()
                         MediaDownloadHistory(applicationContext).finish(batchId, success = true)
+                        io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(applicationContext)
                         return Result.success(workDataOf("uri" to old, "bytes" to cursor.getLong(1), "message" to "Saved to $destination"))
                     }
                 }
@@ -182,6 +183,7 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
                     val uri = MediaStorage.contentUriForFile(applicationContext, finalFile)
                     notifyDownload(filename, total, total, destination, uri, mime)
                     MediaDownloadHistory(applicationContext).finish(batchId, success = true)
+                    io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(applicationContext)
                     return Result.success(workDataOf("uri" to uri.toString(), "path" to finalFile.absolutePath,
                         "bytes" to total, "message" to "Saved to $destination"))
                 }
@@ -232,6 +234,7 @@ class MediaDownloadWorker(context: Context, params: WorkerParameters) : Worker(c
                 prefs.edit().remove(id.toString()).commit()
                 notifyDownload(filename, total, total, destination, uri, mime)
                 MediaDownloadHistory(applicationContext).finish(batchId, success = true)
+                io.github.xblocker.data.RemoteConfigSync.syncSavedMediaIdsAsync(applicationContext)
                 return Result.success(workDataOf("uri" to uri.toString(), "bytes" to total,
                     "message" to "Saved to $destination"))
             }

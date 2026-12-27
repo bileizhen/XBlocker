@@ -3,6 +3,8 @@ package io.github.xblocker
 import android.app.Application
 import io.github.xblocker.data.BridgeVisibility
 import io.github.xblocker.data.CloudSync
+import io.github.xblocker.data.RemoteConfigSync
+import io.github.xblocker.data.XposedServiceClient
 
 class XBlockerApp : Application() {
     override fun onCreate() {
@@ -13,10 +15,13 @@ class XBlockerApp : Application() {
             getSystemService(android.app.NotificationManager::class.java)
                 ?.deleteNotificationChannel("fluid_status_foreground")
         }
-        // Make the LSPosed-shared configuration readable from X after an OEM kills the
-        // provider process when the XBlocker task is dismissed. Also restores the
-        // module-owned notification channels cleared with the app's data.
+        // Restores module-owned notification channels cleared with the app's data.
         runCatching { io.github.xblocker.data.Repository(this).createChannelsIfEnabled() }
+        // Push config and saved-media IDs to LSPosed remote storage as soon as SendBinder connects.
+        XposedServiceClient.addOnConnectedListener {
+            RemoteConfigSync.syncConfigAsync(this, force = true)
+            RemoteConfigSync.syncSavedMediaIdsAsync(this, force = true)
+        }
         // Also re-issued by GrantReceiver after APK updates clear the persisted grant.
         BridgeVisibility.grant(this)
         CloudSync.schedule(this)
