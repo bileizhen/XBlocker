@@ -9,7 +9,7 @@ An LSPosed filtering module for the native X client on Android
   <a href="https://github.com/bileizhen/XBlocker/issues"><img src="https://img.shields.io/github/issues/bileizhen/XBlocker" alt="GitHub Issues"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://developer.android.com/about/versions/pie"><img src="https://img.shields.io/badge/Android-9%2B-blue.svg" alt="Android 9+"></a>
-  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_101-orange.svg" alt="LSPosed API 101"></a>
+  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_101%2F102-orange.svg" alt="LSPosed API 101 / 102"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/v/tag/bileizhen/XBlocker?label=release" alt="Latest Release"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/downloads/bileizhen/XBlocker/total" alt="Downloads"></a>
 </p>
@@ -30,7 +30,7 @@ Block promoted ads also controls SSP policy disabling, video ad-slot filtering a
 
 DexKit locates media menus, current media models and fields by stable features without a host-version allowlist. Results are cached by APK fingerprint and invalidated by package or matching-policy changes. APK discovery has passed for 12.16.3, 12.19.1, 12.23.1 and 12.35.0; real image/video downloads have been checked on 12.35.0. Older or future architecture changes can still require adaptation; unmatched menus retain their original behavior.
 
-Native media viewer menus support downloading the current image or video—plus "Save all (N)" on multi-media posts—to `/storage/emulated/0/DCIM/X/<userId>(@handle)/` (with one-click migration from legacy `Download/X/` and a default-on `.nomedia` toggle to hide downloads from the system gallery), and display a bottom-right "Saved" badge on feed/profile media cards. Images use original size; videos use the highest-bitrate available MP4, streamed in X's foreground process with WorkManager fallback. Live streams, external YouTube videos and HLS-only media are unsupported. Per-file limits are 32 MiB for images and 512 MiB for videos.
+Native media viewer menus support downloading the current image or video—plus "Save all (N)" on multi-media posts—and profile menus offer "Download all media" across both the Media and Posts tabs (profile owner's own posts by default, with an optional toggle to include reposts & quotes). Downloads save to `/storage/emulated/0/DCIM/X/<userId>(@handle)/` (with one-click migration from legacy `Download/X/` and a default-on `.nomedia` toggle to hide downloads from the system gallery), and display a bottom-right "Saved" badge on feed cards, profile media grids, and the Profile Videos tab. Images use original size; videos use the highest-bitrate available MP4, streamed in X's foreground process with WorkManager fallback. Live streams, external YouTube videos and HLS-only media are unsupported. Per-file limits are 32 MiB for images and 512 MiB for videos.
 
 After an APK update, the app discovers the entry point and shows the host/module versions, scan or cache results, and activation status. Fully close and reopen X after updating module code. No Root access is requested.
 
@@ -83,9 +83,9 @@ The code is hosted on [GitHub](https://github.com/bileizhen/XBlocker) and also p
 | Item | Support |
 | --- | --- |
 | Android | 9 (API 28) and later |
-| Framework | LSPosed API 101 |
+| Framework | LSPosed API 101 / 102 (e.g. JingMatrix Vector 2.1 / 2.2+; legacy API 100 unsupported) |
 | FPA embedded loading | Separate `0.3.5-fpa.1` edition, reported usable by the user. See [FPA.md](FPA.md) for setup, validation scope and limitations. |
-| Verified X versions | `12.16.3-release.0`, `12.23.1-prod.01`, `12.35.0-prod.01`, `12.45.1-prod.01`, `12.53.0-prod.01` (on-device media download verification for this update) |
+| Verified X versions | `12.16.3-release.0`, `12.23.1-prod.01`, `12.35.0-prod.01`, `12.45.1-prod.01`, `12.53.0-prod.01`, `12.54.3-prod.01` (on-device media download & Profile Videos badge verification for this release) |
 
 ## Installation
 
@@ -103,7 +103,9 @@ On first launch XBlocker shows a one-time guide that deep-links to the closest O
 
 ### Filtering only works while XBlocker stays in the background?
 
-Allow **XBlocker autostart / associated launch** in your system's app settings (the names vary by device), open XBlocker once, then force-stop and reopen X to test again. Some users on 0.2.7 reported that enabling autostart restored filtering; this does not mean all background issues share the same cause, and there is no need to keep the app locked in the recent apps list.
+Starting with **0.3.8**, Standard XBlocker defaults to **zero-background mode** ("Sync on open"): the X process reads rules and the saved-media index directly through LSPosed `RemotePreferences`, `openRemoteFile`, and the local `HostConfigCache`, and posts live blocking capsules inside X without waking XBlocker. No associated launch permission or locked recent-app card is needed while browsing X; block history syncs automatically the next time you open XBlocker (or choose "Silent" mode to disable history sync entirely).
+
+You only need to allow **XBlocker autostart / associated launch** if you manually switch Sync mode to the legacy **Live reporting** mode. Note also that Standard 0.3.8 targets modern **LSPosed API 101 / 102** (such as JingMatrix Vector 2.1 / 2.2+) and does not load on legacy API 100 builds—upgrade your LSPosed build or use the FPA edition if you are still on API 100.
 
 ### The module is loaded but shows "Reporting blocked" or `Unknown authority`
 

@@ -11,7 +11,7 @@ Android 原生 X 客户端的 LSPosed 过滤模块
   <a href="https://github.com/bileizhen/XBlocker/issues"><img src="https://img.shields.io/github/issues/bileizhen/XBlocker" alt="GitHub Issues"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://developer.android.com/about/versions/pie"><img src="https://img.shields.io/badge/Android-9%2B-blue.svg" alt="Android 9+"></a>
-  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_102-orange.svg" alt="LSPosed API 101"></a>
+  <a href="https://lsposed.org"><img src="https://img.shields.io/badge/LSPosed-API_101%2F102-orange.svg" alt="LSPosed API 101 / 102"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/v/tag/bileizhen/XBlocker?label=release" alt="Latest Release"></a>
   <a href="https://github.com/bileizhen/XBlocker/releases"><img src="https://img.shields.io/github/downloads/bileizhen/XBlocker/total" alt="Downloads"></a>
 </p>
@@ -30,7 +30,7 @@ XBlocker 是一个面向 Android 原生 X 客户端的 LSPosed 过滤模块。�
 
 媒体菜单、当前媒体模型及字段通过 DexKit 按稳定特征动态定位，不设宿主版本白名单；扫描结果按 APK 指纹缓存，更新或特征规则变化后失效。已验证 12.16.3、12.19.1、12.23.1、12.35.0 的 APK 定位，12.35.0 完成图片/视频实机下载验证；更早或未来架构变化仍可能需要补充适配，未匹配的入口保留原样。
 
-媒体查看器原生菜单支持“下载图片 / 下载视频 / 保存”（多图帖子同时提供“保存全部 (N)”）：图片保存原图，视频选择最高码率的可用 MP4，默认保存到 `/storage/emulated/0/DCIM/X/<用户id>(@handle)/`（支持一键迁移旧版 `Download/X/` 目录，并默认写入 `.nomedia` 对系统相册隐藏，可在设置中切换），同时在时间线和主页媒体右下角显示“已保存”角标。使用 X 自带的下载图标，前台分段直传结合后台回退，单个图片上限 32 MiB、视频上限 512 MiB；当前不支持直播、YouTube 外链及只有 HLS 的媒体。
+媒体查看器原生菜单支持“下载图片 / 下载视频 / 保存”（多图帖子同时提供“保存全部 (N)”），个人主页菜单支持一键“下载全部媒体”（合并抓取“媒体”与“帖子”页，默认仅保存贴主原创，可选包含转帖与引用帖）：图片保存原图，视频选择最高码率的可用 MP4，默认保存到 `/storage/emulated/0/DCIM/X/<用户id>(@handle)/`（支持一键迁移旧版 `Download/X/` 目录，并默认写入 `.nomedia` 对系统相册隐藏，可在设置中切换），同时在时间线、主页媒体与主页「视频」页右下角显示“已保存”角标。使用 X 自带的下载图标，前台分段直传结合后台回退，单个图片上限 32 MiB、视频上限 512 MiB；当前不支持直播、YouTube 外链及只有 HLS 的媒体。
 
 覆盖更新后自动定位入口，并显示宿主/模块版本、扫描或缓存结果及生效状态。模块代码更新后仍需彻底关闭并重新打开 X；本功能不请求 Root。
 
@@ -83,9 +83,9 @@ XBlocker 是一个面向 Android 原生 X 客户端的 LSPosed 过滤模块。�
 | 项目 | 支持情况 |
 | --- | --- |
 | Android | 9（API 28）及以上 |
-| 框架 | LSPosed API 101 |
+| 框架 | LSPosed API 101 / 102（如 JingMatrix Vector 2.1 / 2.2+；不兼容旧版 API 100） |
 | FPA 内嵌 | 独立版本 `0.3.5-fpa.1`，用户已反馈可用；安装方法、验证范围及功能边界见 [FPA.md](FPA.md) |
-| 已验证 X | `12.16.3-release.0`、`12.23.1-prod.01`、`12.35.0-prod.01`、`12.45.1-prod.01`、`12.53.0-prod.01`（本次媒体下载实机验证） |
+| 已验证 X | `12.16.3-release.0`、`12.23.1-prod.01`、`12.35.0-prod.01`、`12.45.1-prod.01`、`12.53.0-prod.01`、`12.54.3-prod.01`（本次媒体下载与视频页角标实机验证） |
 
 ## 安装
 
@@ -103,7 +103,9 @@ XBlocker 是一个面向 Android 原生 X 客户端的 LSPosed 过滤模块。�
 
 ### 只有保留 XBlocker 后台才能拦截怎么办？
 
-请在系统应用管理中允许 **XBlocker 自启动 / 关联启动**（名称因系统而异），再打开一次 XBlocker，并强行停止后重新打开 X 复测。已有 0.2.7 用户反馈开启模块自启动后恢复正常；这不代表所有后台问题都由同一原因引起，也无需因此长期锁定后台卡片。
+从 **0.3.8** 起，标准版默认启用**零后台模式**（「仅打开时同步」）：X 进程直接通过 LSPosed 的 `RemotePreferences`、`openRemoteFile` 与宿主本地缓存 `HostConfigCache` 读取规则和已保存媒体索引，并在 X 内直接发布实时拦截胶囊，日常浏览 X 时不再唤醒 XBlocker，也无需允许关联启动或锁定后台卡片；拦截历史会在下次打开 XBlocker 时自动拉取同步（另可选「纯静默」模式完全不回传历史）。
+
+仅当你主动将同步模式切回旧版「实时回报」时，才需要在系统应用管理中允许 **XBlocker 自启动 / 关联启动**。此外，标准版 0.3.8 面向现代 **LSPosed API 101 / 102**（如 JingMatrix Vector 2.1 / 2.2+），不会加载于旧版 API 100 框架；如仍在使用旧版 LSPosed，请先升级框架或改用 FPA 版本。
 
 ### 模块已加载，却显示“回报受阻”或 `Unknown authority`？
 

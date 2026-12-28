@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.bileizhen.xblocker"
         minSdk = 28
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.3.7"
+        versionCode = 27
+        versionName = "0.3.8"
         buildConfigField("boolean", "FPA_COMPAT", fpaCompat.toString())
         manifestPlaceholders["xposedMinVersion"] = if (fpaCompat) "82" else "93"
         manifestPlaceholders["moduleLabel"] = if (fpaCompat) "XBlocker FPA" else "@string/app_name"
